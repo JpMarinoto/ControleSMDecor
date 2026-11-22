@@ -83,6 +83,7 @@ interface Fornecedor {
   cep?: string;
   cidade?: string;
   estado?: string;
+  ehTerceiro?: boolean;
   ativo?: boolean;
   createdAt: string;
 }
@@ -363,6 +364,7 @@ export function Cadastro() {
   const [telefoneFornecedor, setTelefoneFornecedor] = useState('');
   const [enderecoFornecedor, setEnderecoFornecedor] = useState('');
   const [chavePixFornecedor, setChavePixFornecedor] = useState('');
+  const [ehTerceiroFornecedor, setEhTerceiroFornecedor] = useState(false);
   const [logradouroFornecedor, setLogradouroFornecedor] = useState('');
   const [bairroFornecedor, setBairroFornecedor] = useState('');
   const [numeroFornecedor, setNumeroFornecedor] = useState('');
@@ -532,6 +534,7 @@ export function Cadastro() {
         cep: f.cep || "",
         cidade: f.cidade || "",
         estado: f.estado || "",
+        ehTerceiro: Boolean(f.eh_terceiro),
         ativo: f.ativo !== false,
         createdAt: "",
       })));
@@ -687,6 +690,7 @@ export function Cadastro() {
       cep: unformatCep(cepFornecedor) || null,
       cidade: cidadeFornecedor.trim() || null,
       estado: estadoFornecedor || null,
+      eh_terceiro: ehTerceiroFornecedor,
     };
     try {
       setSavingFornecedor(true);
@@ -778,6 +782,7 @@ export function Cadastro() {
     setTelefoneFornecedor('');
     setEnderecoFornecedor('');
     setChavePixFornecedor('');
+    setEhTerceiroFornecedor(false);
     setLogradouroFornecedor('');
     setBairroFornecedor('');
     setNumeroFornecedor('');
@@ -868,6 +873,7 @@ export function Cadastro() {
     setTelefoneFornecedor(fornecedor.telefone);
     setEnderecoFornecedor(fornecedor.endereco || "");
     setChavePixFornecedor(fornecedor.chavePix || "");
+    setEhTerceiroFornecedor(Boolean(fornecedor.ehTerceiro));
     setLogradouroFornecedor(fornecedor.logradouro || "");
     setBairroFornecedor(fornecedor.bairro || "");
     setNumeroFornecedor(fornecedor.numero || "");
@@ -2436,6 +2442,21 @@ export function Cadastro() {
                     />
                   </div>
                 </div>
+                <div className="flex items-start gap-3 rounded-md border p-3">
+                  <Checkbox
+                    id="ehTerceiroFornecedor"
+                    checked={ehTerceiroFornecedor}
+                    onCheckedChange={(c) => setEhTerceiroFornecedor(c === true)}
+                  />
+                  <div className="space-y-0.5">
+                    <Label htmlFor="ehTerceiroFornecedor" className="cursor-pointer font-medium">
+                      É terceiro (terceirização)
+                    </Label>
+                    <p className="text-xs text-muted-foreground">
+                      Aparece como opção de terceiro na aba Terceirização.
+                    </p>
+                  </div>
+                </div>
                 <div className="border-t pt-4 space-y-4">
                   <h4 className="text-sm font-medium">Endereço</h4>
                   <div className="grid gap-4 md:grid-cols-2">
@@ -2579,7 +2600,14 @@ export function Cadastro() {
                     <CardContent className="p-4">
                       <div className="flex items-center justify-between">
                         <div className="flex-1">
-                          <h3 className="font-medium mb-2">{fornecedor.nomeRazaoSocial}</h3>
+                          <h3 className="font-medium mb-2 flex flex-wrap items-center gap-2">
+                            {fornecedor.nomeRazaoSocial}
+                            {fornecedor.ehTerceiro ? (
+                              <span className="text-[11px] font-normal rounded bg-amber-100 text-amber-800 px-1.5 py-0.5">
+                                Terceiro
+                              </span>
+                            ) : null}
+                          </h3>
                           <div className="grid gap-1 text-sm text-muted-foreground">
                             {fornecedor.cpfCnpj && <p>📄 {fornecedor.cpfCnpj}</p>}
                             {fornecedor.telefone && <p>📞 {fornecedor.telefone}</p>}

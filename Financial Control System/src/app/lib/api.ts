@@ -1681,4 +1681,277 @@ export const api = {
       fonte: "api" | "placeholder";
     }>;
   },
+
+  getTerceirizacaoControle: async (
+    status: "no_terceiro" | "retornada" | "todos" = "no_terceiro",
+    terceiroId?: number | string
+  ) => {
+    const qs = new URLSearchParams({ status });
+    if (terceiroId) qs.set("terceiro_id", String(terceiroId));
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/?${qs}`, {
+      headers: authHeaders(),
+    });
+    if (!response.ok) return [];
+    const data = await response.json().catch(() => null);
+    return Array.isArray(data) ? data : [];
+  },
+
+  getTerceirizacaoTerceiro: async (terceiroId: string | number) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/terceiro/${terceiroId}/`, {
+      headers: authHeaders(),
+    });
+    return readJsonOrThrow(response) as Promise<{
+      terceiro_id: number;
+      terceiro_nome: string;
+      resumo: {
+        qtd_enviada: number;
+        qtd_no_terceiro: number;
+        qtd_retornada: number;
+        valor_mao_obra: number;
+        romaneios: number;
+        romaneios_abertos: number;
+        romaneios_concluidos: number;
+      };
+      fechamento: {
+        qtd_enviada: number;
+        qtd_retornada: number;
+        qtd_pendente: number;
+        total_mao_obra: number;
+        romaneios_abertos: number;
+        romaneios_concluidos: number;
+      };
+      romaneios: unknown[];
+      romaneios_abertos: {
+        compra_id: number | null;
+        numero_venda_fornecedor: string;
+        fornecedor_compra_nome: string;
+        compra_data: string | null;
+        qtd_enviada: number;
+        qtd_no_terceiro: number;
+        qtd_retornada: number;
+        valor_mao_obra: number;
+        concluido: boolean;
+        pecas: {
+          id: number;
+          produto_id?: number;
+          produto_nome: string;
+          quantidade: number;
+          quantidade_retornada: number;
+          quantidade_no_terceiro: number;
+          valor_mao_obra: number;
+          status: string;
+          status_label: string;
+          data_envio: string | null;
+          observacao: string;
+          compra_id: number | null;
+        }[];
+      }[];
+      romaneios_concluidos: {
+        compra_id: number | null;
+        numero_venda_fornecedor: string;
+        fornecedor_compra_nome: string;
+        compra_data: string | null;
+        qtd_enviada: number;
+        qtd_no_terceiro: number;
+        qtd_retornada: number;
+        valor_mao_obra: number;
+        concluido: boolean;
+        pecas: {
+          id: number;
+          produto_id?: number;
+          produto_nome: string;
+          quantidade: number;
+          quantidade_retornada: number;
+          quantidade_no_terceiro: number;
+          valor_mao_obra: number;
+          status: string;
+          status_label: string;
+          data_envio: string | null;
+          observacao: string;
+          compra_id: number | null;
+        }[];
+      }[];
+    }>;
+  },
+
+  retornarTerceirizacao: async (body: {
+    peca_id: number;
+    quantidade: number;
+    data_retorno?: string;
+    observacao?: string;
+  }) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/retornar/`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response) as Promise<{
+      ok: boolean;
+      aplicado: number;
+      excedente: number;
+      avisos: string[];
+      distribuicao: { peca_id: number; compra_id: number | null; quantidade: number; produto_nome: string }[];
+      romaneios_concluidos: number[];
+      disponivel_romaneio: number;
+      disponivel_total_produto: number;
+    }>;
+  },
+
+  getTerceirizacaoHistorico: async (params?: {
+    terceiro_id?: number | string;
+    compra_id?: number | string;
+    data_inicio?: string;
+    data_fim?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.terceiro_id) qs.set("terceiro_id", String(params.terceiro_id));
+    if (params?.compra_id) qs.set("compra_id", String(params.compra_id));
+    if (params?.data_inicio) qs.set("data_inicio", params.data_inicio);
+    if (params?.data_fim) qs.set("data_fim", params.data_fim);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/historico/?${qs}`, {
+      headers: authHeaders(),
+    });
+    if (!response.ok) {
+      return { itens: [], resumo: { quantidade: 0, valor_mao_obra_total: 0, por_terceiro: [] } };
+    }
+    const data = await response.json().catch(() => null);
+    // Compatível com resposta antiga (lista) e nova (objeto com resumo)
+    if (Array.isArray(data)) {
+      const itens = data as Array<{
+        quantidade?: number;
+        valor_mao_obra?: number;
+        valor_mao_obra_total?: number;
+        terceiro_id?: number | null;
+        terceiro_nome?: string;
+      }>;
+      const porMap = new Map<
+        string | number,
+        { terceiro_id: number | null; terceiro_nome: string; quantidade: number; valor_mao_obra_total: number }
+      >();
+      let totalQ = 0;
+      let totalMo = 0;
+      for (const i of itens) {
+        const q = Number(i.quantidade || 0);
+        const mo =
+          i.valor_mao_obra_total != null
+            ? Number(i.valor_mao_obra_total)
+            : Number(i.valor_mao_obra || 0) * q;
+        totalQ += q;
+        totalMo += mo;
+        const key = i.terceiro_id ?? i.terceiro_nome ?? "—";
+        const cur = porMap.get(key) || {
+          terceiro_id: i.terceiro_id ?? null,
+          terceiro_nome: i.terceiro_nome || "—",
+          quantidade: 0,
+          valor_mao_obra_total: 0,
+        };
+        cur.quantidade += q;
+        cur.valor_mao_obra_total = Math.round((cur.valor_mao_obra_total + mo) * 100) / 100;
+        porMap.set(key, cur);
+      }
+      return {
+        itens,
+        resumo: {
+          quantidade: totalQ,
+          valor_mao_obra_total: Math.round(totalMo * 100) / 100,
+          por_terceiro: [...porMap.values()],
+        },
+      };
+    }
+    return {
+      itens: Array.isArray(data?.itens) ? data.itens : [],
+      resumo: data?.resumo || { quantidade: 0, valor_mao_obra_total: 0, por_terceiro: [] },
+    };
+  },
+
+  getTerceirizacaoCompra: async (compraId: string | number) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/compra/${compraId}/`, {
+      headers: authHeaders(),
+    });
+    return readJsonOrThrow(response) as Promise<{
+      id: number;
+      fornecedor_id: number;
+      fornecedor_nome: string;
+      numero_venda_fornecedor: string;
+      data: string | null;
+      cancelada: boolean;
+      itens: {
+        id: number;
+        produto_id: number;
+        produto_nome: string;
+        quantidade: number;
+        quantidade_no_terceiro: number;
+        quantidade_disponivel: number;
+        terceirizacoes_ativas: {
+          id: number;
+          quantidade: number;
+          quantidade_no_terceiro?: number;
+          terceiro_nome: string;
+          valor_mao_obra?: number;
+          data_envio: string | null;
+          observacao: string;
+        }[];
+      }[];
+    }>;
+  },
+
+  marcarTerceirizacao: async (body: {
+    compra_id: number;
+    terceiro_id: number;
+    data_envio?: string;
+    observacao?: string;
+    valor_mao_obra?: number | string;
+    itens: {
+      compra_produto_id: number;
+      quantidade: number;
+      valor_mao_obra?: number | string;
+      observacao?: string;
+    }[];
+  }) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/marcar/`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response) as Promise<{
+      ok: boolean;
+      criadas: unknown[];
+      avisos?: string[];
+    }>;
+  },
+
+  patchTerceirizacao: async (
+    id: number,
+    body: {
+      status?: "no_terceiro" | "retornada";
+      retornar_quantidade?: number;
+      quantidade_retornada?: number;
+      data_retorno?: string;
+      observacao?: string;
+      quantidade?: number;
+      valor_mao_obra?: number | string;
+      terceiro_id?: number | null;
+    }
+  ) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/${id}/`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response);
+  },
+
+  deleteTerceirizacao: async (id: number) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/${id}/`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+    if (response.status === 204) return;
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(messageFromApiError(body) || `HTTP ${response.status}`);
+    }
+  },
 };

@@ -50,6 +50,11 @@ class Fornecedor(models.Model):
     cep = models.CharField(max_length=9, blank=True, null=True)
     cidade = models.CharField(max_length=100, blank=True, null=True)
     estado = models.CharField(max_length=2, blank=True, null=True, verbose_name="UF")
+    eh_terceiro = models.BooleanField(
+        default=False,
+        verbose_name='É terceiro (terceirização)',
+        help_text='Se marcado, aparece como opção de terceiro na aba Terceirização.',
+    )
 
     def __str__(self):
         return self.nome
@@ -189,6 +194,138 @@ class ItemVenda(models.Model):
     @property
     def total_item(self):
         return self.quantidade * self.preco_unitario
+
+
+class PecaTerceirizada(models.Model):
+    """Peça de uma compra (romaneio) enviada a terceiro para produção."""
+    STATUS_NO_TERCEIRO = 'no_terceiro'
+    STATUS_RETORNADA = 'retornada'
+    STATUS_CHOICES = [
+        (STATUS_NO_TERCEIRO, 'No terceiro'),
+        (STATUS_RETORNADA, 'Retornada'),
+    ]
+
+    compra_produto = models.ForeignKey(
+        'CompraProduto',
+        on_delete=models.CASCADE,
+        related_name='terceirizacoes',
+        null=True,
+        blank=True,
+    )
+    # Legado (primeira versão usava venda); mantido nullable para migração suave.
+    item_venda = models.ForeignKey(
+        ItemVenda,
+        on_delete=models.CASCADE,
+        related_name='terceirizacoes',
+        null=True,
+        blank=True,
+    )
+    quantidade = models.PositiveIntegerField(default=1, verbose_name='Qtd enviada')
+    quantidade_retornada = models.PositiveIntegerField(
+        default=0,
+        verbose_name='Qtd já trazida de volta',
+    )
+    valor_mao_obra = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0'),
+        verbose_name='Mão de obra unitária',
+        help_text='Valor cobrado pelo terceiro por peça. Total = unitário × quantidade.',
+    )
+    terceiro = models.ForeignKey(
+        Fornecedor,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='pecas_terceirizadas',
+        verbose_name='Terceiro (fornecedor)',
+    )
+    terceiro_nome = models.CharField(
+        max_length=200,
+        blank=True,
+        verbose_name='Nome do terceiro',
+        help_text='Usado quando não há fornecedor cadastrado.',
+    )
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES, default=STATUS_NO_TERCEIRO
+    )
+    data_envio = models.DateField(default=timezone.now)
+    data_retorno = models.DateField(null=True, blank=True)
+    observacao = models.CharField(max_length=255, blank=True)
+    criado_em = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Peça terceirizada'
+        verbose_name_plural = 'Peças terceirizadas'
+        ordering = ['-data_envio', '-id']
+
+    def __str__(self):
+        item = self.compra_produto or self.item_venda
+        prod = getattr(item, 'produto', None) if item else None
+        nome = getattr(prod, 'nome', '?')
+        return f"{nome} x{self.quantidade} ({self.get_status_display()})"
+
+    @property
+    def quantidade_no_terceiro(self):
+        return max(0, int(self.quantidade) - int(self.quantidade_retornada or 0))
+
+    @property
+    def nome_terceiro_display(self):
+        if self.terceiro_id:
+            return self.terceiro.nome
+        return (self.terceiro_nome or '').strip() or '—'
+
+    def sincronizar_status(self):
+        """Atualiza status conforme qtd ainda no terceiro."""
+        if self.quantidade_no_terceiro <= 0:
+            self.status = self.STATUS_RETORNADA
+            if not self.data_retorno:
+                self.data_retorno = timezone.localdate()
+        else:
+            self.status = self.STATUS_NO_TERCEIRO
+            if self.quantidade_retornada == 0:
+                self.data_retorno = None
+
+
+class RetornoTerceirizacaoHistorico(models.Model):
+    """Histórico de cada anotação de peças trazidas do terceiro."""
+    peca = models.ForeignKey(
+        PecaTerceirizada,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='historico_retornos',
+    )
+    terceiro = models.ForeignKey(
+        Fornecedor,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='historico_retornos_terceirizacao',
+    )
+    terceiro_nome = models.CharField(max_length=200, blank=True)
+    compra_id = models.PositiveIntegerField(null=True, blank=True)
+    numero_venda_fornecedor = models.CharField(max_length=64, blank=True, default='')
+    produto_id = models.PositiveIntegerField(null=True, blank=True)
+    produto_nome = models.CharField(max_length=255, blank=True)
+    quantidade = models.PositiveIntegerField()
+    valor_mao_obra = models.DecimalField(
+        max_digits=12, decimal_places=4, default=0,
+        help_text='Valor unitário de mão de obra no momento do retorno',
+    )
+    data_retorno = models.DateField(default=timezone.now)
+    observacao = models.CharField(max_length=255, blank=True)
+    criado_em = models.DateTimeField(auto_now_add=True)
+    usuario_nome = models.CharField(max_length=150, blank=True)
+
+    class Meta:
+        verbose_name = 'Histórico retorno terceirização'
+        verbose_name_plural = 'Históricos retorno terceirização'
+        ordering = ['-criado_em', '-id']
+
+    def __str__(self):
+        return f"{self.produto_nome} x{self.quantidade} ({self.data_retorno})"
+
 
 class Pagamento(models.Model):
     cliente = models.ForeignKey(Cliente, on_delete=models.PROTECT, related_name='pagamentos')

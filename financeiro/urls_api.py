@@ -80,4 +80,11 @@ urlpatterns = [
     path('shopee/lojas/<int:pk>/', views_api.ShopeeLojaDetail.as_view()),
     path('shopee/lojas/<int:pk>/oauth/start/', views_api.ShopeeOAuthStart.as_view()),
     path('shopee/oauth/callback/', views_api.ShopeeOAuthCallback.as_view()),
+    path('terceirizacao/', views_api.TerceirizacaoControle.as_view()),
+    path('terceirizacao/marcar/', views_api.TerceirizacaoMarcar.as_view()),
+    path('terceirizacao/retornar/', views_api.TerceirizacaoRetornar.as_view()),
+    path('terceirizacao/historico/', views_api.TerceirizacaoHistorico.as_view()),
+    path('terceirizacao/terceiro/<int:terceiro_id>/', views_api.TerceirizacaoTerceiroDetalhe.as_view()),
+    path('terceirizacao/compra/<int:compra_id>/', views_api.TerceirizacaoCompraItens.as_view()),
+    path('terceirizacao/<int:pk>/', views_api.TerceirizacaoDetail.as_view()),
 ]

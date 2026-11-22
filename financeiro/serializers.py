@@ -74,6 +74,7 @@ class FornecedorSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'ativo', 'nome', 'cpf', 'cnpj', 'telefone', 'chave_pix',
             'endereco', 'logradouro', 'bairro', 'numero', 'ponto_referencia', 'cep', 'cidade', 'estado',
+            'eh_terceiro',
         ]
 
 

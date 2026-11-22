@@ -265,6 +265,7 @@ export function ClienteDetalhe() {
   const [contas, setContas] = useState<{ id: number; nome: string }[]>([]);
   const [pagamentoLoading, setPagamentoLoading] = useState(false);
   const [pagamentoMetodo, setPagamentoMetodo] = useState<string>("Dinheiro");
+  const [pagamentoObs, setPagamentoObs] = useState("");
   const [editPagamentoOpen, setEditPagamentoOpen] = useState(false);
   const [editPagamentoId, setEditPagamentoId] = useState<number | null>(null);
   const [editPagValor, setEditPagValor] = useState("");
@@ -961,6 +962,7 @@ export function ClienteDetalhe() {
     setPagamentoValor("");
     setPagamentoContaId("");
     setPagamentoMetodo("Dinheiro");
+    setPagamentoObs("");
     setPagamentoData(getTodayLocalISO());
     loadContas();
     setPagamentoOpen(true);
@@ -981,6 +983,7 @@ export function ClienteDetalhe() {
         valor,
         metodo: pagamentoMetodo,
         data: pagamentoData,
+        ...(pagamentoObs.trim() ? { observacao: pagamentoObs.trim() } : {}),
         ...(pagamentoContaId && pagamentoContaId !== "nenhuma" ? { conta_id: Number(pagamentoContaId) } : {}),
       });
       toast.success("Pagamento lançado com sucesso.");
@@ -988,6 +991,7 @@ export function ClienteDetalhe() {
       setPagamentoValor("");
       setPagamentoContaId("");
       setPagamentoMetodo("Dinheiro");
+      setPagamentoObs("");
       setPagamentoData(getTodayLocalISO());
       loadDetalhe();
     } catch {
@@ -1204,6 +1208,17 @@ export function ClienteDetalhe() {
                 onChange={(e) => setPagamentoData(e.target.value || getTodayLocalISO())}
               />
               <p className="text-xs text-muted-foreground">Sugestão: hoje. Você pode alterar se quiser.</p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="pagamentoObs">Observação (opcional)</Label>
+              <Input
+                id="pagamentoObs"
+                type="text"
+                value={pagamentoObs}
+                onChange={(e) => setPagamentoObs(e.target.value)}
+                placeholder="Ex.: ref. parcela, comprovante..."
+                maxLength={255}
+              />
             </div>
             <div className="space-y-2">
               <Label>Conta bancária (opcional)</Label>

@@ -7,6 +7,7 @@ import { Venda } from "./pages/Venda";
 import { Layout } from "./components/Layout";
 import { Logs } from "./pages/Logs";
 import { Estoque } from "./pages/Estoque";
+import { Terceirizacao } from "./pages/Terceirizacao";
 import { Financas } from "./pages/Financas";
 import { OutrosAReceber } from "./pages/OutrosAReceber";
 import { Caixa } from "./pages/Caixa";
@@ -40,6 +41,7 @@ export const router = createBrowserRouter(
         { path: "compra", element: <BlockCliente><Compra /></BlockCliente> },
         { path: "venda", element: <BlockCliente><Venda /></BlockCliente> },
         { path: "estoque", element: <BlockCliente><Estoque /></BlockCliente> },
+        { path: "terceirizacao", element: <BlockCliente><Terceirizacao /></BlockCliente> },
         { path: "caixa", element: <Navigate to="/financas/caixa" replace /> },
         { path: "financas", element: <RequireChefe><Financas /></RequireChefe> },
         { path: "financas/caixa", element: <RequireChefe><Caixa /></RequireChefe> },

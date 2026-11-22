@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Outlet, Link, useLocation } from "react-router";
-import { LayoutDashboard, Menu, UserPlus, ShoppingCart, TrendingUp, ArrowLeftRight, Wallet, FileText, ArrowDownCircle, Package, CreditCard, Receipt, Building2, Users, Truck, UserCog, LogOut, UserCircle, Tag, Store } from "lucide-react";
+import { LayoutDashboard, Menu, UserPlus, ShoppingCart, TrendingUp, ArrowLeftRight, Wallet, FileText, ArrowDownCircle, Package, CreditCard, Receipt, Building2, Users, Truck, UserCog, LogOut, UserCircle, Tag, Store, Factory } from "lucide-react";
 import { Button } from "./ui/button";
 import { Sheet, SheetContent, SheetTrigger } from "./ui/sheet";
 import {
@@ -49,6 +49,7 @@ export function Layout() {
       { name: 'Nova Compra', path: '/compra', icon: ShoppingCart },
       { name: 'Nova Venda', path: '/venda', icon: TrendingUp },
       { name: 'Estoque', path: '/estoque', icon: Package },
+      { name: 'Terceirização', path: '/terceirizacao', icon: Factory },
     ],
     ...(user?.pode_acessar_precificacao
       ? [[{ name: 'Precificação', path: '/precificacao', icon: Tag } as NavItem]]
@@ -69,6 +70,7 @@ export function Layout() {
       { name: 'Vendas', path: '/venda', icon: TrendingUp },
       { name: 'Compras', path: '/compra', icon: ShoppingCart },
       { name: 'Estoque', path: '/estoque', icon: Package },
+      { name: 'Terceirização', path: '/terceirizacao', icon: Factory },
     ],
     // Relacionamentos
     [
@@ -99,7 +101,9 @@ export function Layout() {
     location.pathname === "/precificacao" ||
     location.pathname.startsWith("/precificacao/") ||
     location.pathname.startsWith("/fornecedores/") ||
-    location.pathname.startsWith("/clientes/");
+    location.pathname.startsWith("/clientes/") ||
+    location.pathname === "/terceirizacao" ||
+    location.pathname.startsWith("/terceirizacao/");
   const isFornecedorRoute =
     location.pathname === "/fornecedores" || location.pathname.startsWith("/fornecedores/");
 
