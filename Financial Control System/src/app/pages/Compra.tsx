@@ -37,6 +37,9 @@ import {
   parseLancamentoToTime,
   getTodayLocalISO,
   formatCurrencyBrl,
+  formatDecimalInput,
+  parsePrecoDecimal,
+  parseQtdInteira,
 } from "../lib/format";
 import { useAuth } from "../contexts/AuthContext";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
@@ -418,7 +421,9 @@ function precoUniProdutoCompra(p: {
 } | null | undefined): string {
   if (!p) return "";
   const preco = p.preco_custo ?? p.precoCusto ?? p.preco_unitario_base ?? p.precoUnitarioBase;
-  return preco != null && preco !== "" ? String(preco) : "";
+  if (preco == null || preco === "") return "";
+  const n = parsePrecoDecimal(preco);
+  return Number.isFinite(n) ? formatDecimalInput(n) : String(preco);
 }
 
 /** Elegível para compra: não fabricado e com fornecedor cadastrado. */
@@ -426,38 +431,6 @@ function produtoElegivelCompraPronta(p: any) {
   if (p.fabricado) return false;
   const fid = p.fornecedor ?? p.fornecedor_id ?? p.fornecedorId;
   return fid != null && fid !== "" && String(fid) !== "null" && String(fid) !== "undefined";
-}
-
-/**
- * Quantidade inteira na compra: parseInt("2999.999…", 10) vira 2999 (input number / float em texto).
- * Aceita milhar pt-BR (ex.: 30.000).
- */
-function parseQtdInteira(raw: string | number): number | null {
-  if (raw === "" || raw === null || raw === undefined) return null;
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw)) return null;
-    const r = Math.round(raw);
-    return r > 0 ? r : null;
-  }
-  const s = String(raw).trim().replace(/\s/g, "");
-  if (!s) return null;
-  const milharOpcDecimal = /^(\d{1,3}(?:\.\d{3})+)(?:,\d+)?$/;
-  const norm = milharOpcDecimal.test(s) ? s.replace(/\./g, "").replace(",", ".") : s.replace(",", ".");
-  const n = parseFloat(norm);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  const r = Math.round(n);
-  return r > 0 ? r : null;
-}
-
-/** Preço unitário pt-BR (vírgula ou ponto) → número; inválido → NaN. */
-function parsePrecoDecimal(raw: string | number): number {
-  if (typeof raw === "number") return Number.isFinite(raw) ? raw : NaN;
-  const s = String(raw ?? "").trim().replace(/\s/g, "");
-  if (!s) return NaN;
-  const milharOpcDecimal = /^(\d{1,3}(?:\.\d{3})+)(?:,\d+)?$/;
-  const norm = milharOpcDecimal.test(s) ? s.replace(/\./g, "").replace(",", ".") : s.replace(",", ".");
-  const n = parseFloat(norm);
-  return Number.isFinite(n) ? n : NaN;
 }
 
 export function Compra() {
@@ -932,7 +905,7 @@ export function Compra() {
               ...i,
               quantidade: String(qtd),
               ...(isChefe
-                ? { precoUnitario: String(parsePrecoDecimal(editPreco)) }
+                ? { precoUnitario: formatDecimalInput(parsePrecoDecimal(editPreco)) }
                 : {}),
             }
           : i
@@ -953,7 +926,7 @@ export function Compra() {
   const abrirEditarItem = (item: ItemCompra, ordemId: string | number) => {
     setEditingItem({ ...item, ordemId });
     setEditCompraQtd(String(item.quantidade));
-    setEditCompraPreco(String(item.preco_no_dia));
+    setEditCompraPreco(formatDecimalInput(Number(item.preco_no_dia)));
   };
 
   const salvarEdicaoItemCompra = async () => {
@@ -1397,9 +1370,9 @@ export function Compra() {
                   <div className="h-10 px-3 py-2 border rounded-md bg-muted flex items-center">
                     <span className="text-lg font-semibold">
                       {(() => {
-                        const qtd = parseQtdInteira(quantidade) ?? parseFloat(String(quantidade).replace(",", "."));
+                        const qtd = parseQtdInteira(quantidade) ?? 0;
                         const preco = parsePrecoDecimal(precoUnitario);
-                        const total = Number.isFinite(qtd) && Number.isFinite(preco) ? qtd * preco : 0;
+                        const total = qtd > 0 && Number.isFinite(preco) ? qtd * preco : 0;
                         return formatCurrencyBrl(total);
                       })()}
                     </span>
@@ -1448,7 +1421,7 @@ export function Compra() {
                           id: `${Date.now()}-${prev.length}`,
                           produtoId,
                           quantidade: String(qtd),
-                          precoUnitario: String(precoParaItem),
+                          precoUnitario: formatDecimalInput(precoParaItem),
                         },
                       ]);
                       setProdutoId('');

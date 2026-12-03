@@ -1779,6 +1779,8 @@ export const api = {
     quantidade: number;
     data_retorno?: string;
     observacao?: string;
+    /** Quando volta outro SKU (ex.: enviou 45x10, veio 40x10). */
+    produto_recebido_id?: number | string | null;
   }) => {
     const response = await fetch(`${API_BASE_URL}/terceirizacao/retornar/`, {
       method: "POST",
@@ -1800,23 +1802,26 @@ export const api = {
   getTerceirizacaoHistorico: async (params?: {
     terceiro_id?: number | string;
     compra_id?: number | string;
+    peca_id?: number | string;
     data_inicio?: string;
     data_fim?: string;
+    pago?: "all" | "aberto" | "pago" | boolean;
     limit?: number;
   }) => {
     const qs = new URLSearchParams();
     if (params?.terceiro_id) qs.set("terceiro_id", String(params.terceiro_id));
     if (params?.compra_id) qs.set("compra_id", String(params.compra_id));
+    if (params?.peca_id) qs.set("peca_id", String(params.peca_id));
     if (params?.data_inicio) qs.set("data_inicio", params.data_inicio);
     if (params?.data_fim) qs.set("data_fim", params.data_fim);
+    if (params?.pago === true || params?.pago === "pago") qs.set("pago", "1");
+    if (params?.pago === false || params?.pago === "aberto") qs.set("pago", "0");
     if (params?.limit) qs.set("limit", String(params.limit));
     const response = await fetch(`${API_BASE_URL}/terceirizacao/historico/?${qs}`, {
       headers: authHeaders(),
     });
-    if (!response.ok) {
-      return { itens: [], resumo: { quantidade: 0, valor_mao_obra_total: 0, por_terceiro: [] } };
-    }
-    const data = await response.json().catch(() => null);
+    // Falha precisa virar erro: devolver zeros mostraria "R$ 0,00" a pagar.
+    const data = (await readJsonOrThrow(response)) as any;
     // Compatível com resposta antiga (lista) e nova (objeto com resumo)
     if (Array.isArray(data)) {
       const itens = data as Array<{
@@ -1825,6 +1830,7 @@ export const api = {
         valor_mao_obra_total?: number;
         terceiro_id?: number | null;
         terceiro_nome?: string;
+        pago?: boolean;
       }>;
       const porMap = new Map<
         string | number,
@@ -1832,6 +1838,10 @@ export const api = {
       >();
       let totalQ = 0;
       let totalMo = 0;
+      let qtdAberto = 0;
+      let valorAberto = 0;
+      let qtdPago = 0;
+      let valorPago = 0;
       for (const i of itens) {
         const q = Number(i.quantidade || 0);
         const mo =
@@ -1840,30 +1850,102 @@ export const api = {
             : Number(i.valor_mao_obra || 0) * q;
         totalQ += q;
         totalMo += mo;
-        const key = i.terceiro_id ?? i.terceiro_nome ?? "—";
-        const cur = porMap.get(key) || {
-          terceiro_id: i.terceiro_id ?? null,
-          terceiro_nome: i.terceiro_nome || "—",
-          quantidade: 0,
-          valor_mao_obra_total: 0,
-        };
-        cur.quantidade += q;
-        cur.valor_mao_obra_total = Math.round((cur.valor_mao_obra_total + mo) * 100) / 100;
-        porMap.set(key, cur);
+        if (i.pago) {
+          qtdPago += q;
+          valorPago += mo;
+        } else {
+          qtdAberto += q;
+          valorAberto += mo;
+          const key = i.terceiro_id ?? i.terceiro_nome ?? "—";
+          const cur = porMap.get(key) || {
+            terceiro_id: i.terceiro_id ?? null,
+            terceiro_nome: i.terceiro_nome || "—",
+            quantidade: 0,
+            valor_mao_obra_total: 0,
+          };
+          cur.quantidade += q;
+          cur.valor_mao_obra_total = Math.round((cur.valor_mao_obra_total + mo) * 100) / 100;
+          porMap.set(key, cur);
+        }
       }
       return {
         itens,
         resumo: {
           quantidade: totalQ,
-          valor_mao_obra_total: Math.round(totalMo * 100) / 100,
+          valor_mao_obra_total: Math.round(valorAberto * 100) / 100,
+          quantidade_em_aberto: qtdAberto,
+          valor_em_aberto: Math.round(valorAberto * 100) / 100,
+          quantidade_pago: qtdPago,
+          valor_pago: Math.round(valorPago * 100) / 100,
           por_terceiro: [...porMap.values()],
         },
       };
     }
     return {
       itens: Array.isArray(data?.itens) ? data.itens : [],
-      resumo: data?.resumo || { quantidade: 0, valor_mao_obra_total: 0, por_terceiro: [] },
+      resumo: data?.resumo || {
+        quantidade: 0,
+        valor_mao_obra_total: 0,
+        quantidade_em_aberto: 0,
+        valor_em_aberto: 0,
+        quantidade_pago: 0,
+        valor_pago: 0,
+        por_terceiro: [],
+      },
     };
+  },
+
+  marcarTerceirizacaoHistoricoPago: async (body: {
+    ids?: Array<number | string>;
+    compra_id?: number | string;
+    terceiro_id?: number | string;
+    data_inicio?: string;
+    data_fim?: string;
+    pago?: boolean;
+  }) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/historico/marcar-pago/`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ids: body.ids,
+        compra_id: body.compra_id,
+        terceiro_id: body.terceiro_id,
+        data_inicio: body.data_inicio,
+        data_fim: body.data_fim,
+        pago: body.pago !== false,
+      }),
+    });
+    return readJsonOrThrow(response) as Promise<{
+      ok: boolean;
+      pago: boolean;
+      afetados: number;
+      compra_id: number | null;
+    }>;
+  },
+
+  updateTerceirizacaoHistorico: async (
+    id: number | string,
+    body: {
+      quantidade?: number;
+      data_retorno?: string;
+      observacao?: string;
+      produto_recebido_id?: number | string | null;
+    }
+  ) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/historico/${id}/`, {
+      method: "PATCH",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response);
+  },
+
+  deleteTerceirizacaoHistorico: async (id: number | string) => {
+    const response = await fetch(`${API_BASE_URL}/terceirizacao/historico/${id}/`, {
+      method: "DELETE",
+      headers: authHeaders(),
+    });
+    return readJsonOrThrow(response) as Promise<{ ok: boolean }>;
   },
 
   getTerceirizacaoCompra: async (compraId: string | number) => {
@@ -1933,6 +2015,8 @@ export const api = {
       quantidade?: number;
       valor_mao_obra?: number | string;
       terceiro_id?: number | null;
+      /** Troca o produto só na terceirização (null = volta ao da compra). */
+      produto_id?: number | string | null;
     }
   ) => {
     const response = await fetch(`${API_BASE_URL}/terceirizacao/${id}/`, {

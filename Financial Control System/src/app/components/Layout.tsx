@@ -101,9 +101,10 @@ export function Layout() {
     location.pathname === "/precificacao" ||
     location.pathname.startsWith("/precificacao/") ||
     location.pathname.startsWith("/fornecedores/") ||
-    location.pathname.startsWith("/clientes/") ||
-    location.pathname === "/terceirizacao" ||
-    location.pathname.startsWith("/terceirizacao/");
+    location.pathname.startsWith("/clientes/");
+  // Tela de borda a borda: lista lateral e painel cuidam do próprio espaçamento.
+  const isTerceirizacaoRoute =
+    location.pathname === "/terceirizacao" || location.pathname.startsWith("/terceirizacao/");
   const isFornecedorRoute =
     location.pathname === "/fornecedores" || location.pathname.startsWith("/fornecedores/");
 
@@ -247,7 +248,9 @@ export function Layout() {
       {/* Main Content */}
       <main
         className={
-          isFornecedorRoute
+          isTerceirizacaoRoute
+            ? "w-full text-foreground [overflow-anchor:none]"
+            : isFornecedorRoute
             ? "mx-auto w-full max-w-none px-8 sm:px-12 md:px-16 lg:px-20 xl:px-24 py-6 md:py-8 text-foreground [overflow-anchor:none]"
             : mainContentFullWidth
               ? "mx-auto w-full max-w-none px-6 sm:px-8 md:px-12 lg:px-16 py-5 md:py-7 text-foreground [overflow-anchor:none]"

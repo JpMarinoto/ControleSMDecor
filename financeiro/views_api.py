@@ -4639,6 +4639,10 @@ def _peca_terceirizada_payload(p: PecaTerceirizada) -> dict:
     total_mo_enviada = float(unit_mo * qtd_env)
     total_mo_retornada = float(unit_mo * qtd_ret)
     total_mo_pendente = float(unit_mo * qtd_la)
+    efetivo = p.produto_efetivo
+    efetivo_id = efetivo.id if efetivo is not None else None
+    efetivo_nome = efetivo.nome if efetivo is not None else ''
+    cat = getattr(efetivo, 'categoria', None) if efetivo is not None else None
     base = {
         'id': p.id,
         'quantidade': qtd_env,
@@ -4657,11 +4661,18 @@ def _peca_terceirizada_payload(p: PecaTerceirizada) -> dict:
         'data_envio': p.data_envio.isoformat() if p.data_envio else None,
         'data_retorno': p.data_retorno.isoformat() if p.data_retorno else None,
         'observacao': p.observacao or '',
+        'produto_id': efetivo_id,
+        'produto_nome': efetivo_nome,
+        'produto_alterado': bool(p.produto_id),
+        'categoria_id': cat.id if cat is not None else None,
+        'categoria_nome': (cat.nome or '').strip() if cat is not None else '',
     }
     item = p.compra_produto
     if item is None:
         iv = p.item_venda
         venda = iv.venda if iv else None
+        original_id = iv.produto_id if iv else None
+        original_nome = iv.produto.nome if iv and iv.produto_id else ''
         return {
             **base,
             'compra_produto_id': None,
@@ -4669,8 +4680,8 @@ def _peca_terceirizada_payload(p: PecaTerceirizada) -> dict:
             'numero_venda_fornecedor': '',
             'fornecedor_compra_id': None,
             'fornecedor_compra_nome': '',
-            'produto_id': iv.produto_id if iv else None,
-            'produto_nome': iv.produto.nome if iv and iv.produto_id else '',
+            'produto_original_id': original_id,
+            'produto_original_nome': original_nome,
             'quantidade_item': iv.quantidade if iv else 0,
             'compra_data': None,
             'venda_id_legado': venda.id if venda else None,
@@ -4685,8 +4696,8 @@ def _peca_terceirizada_payload(p: PecaTerceirizada) -> dict:
         'numero_venda_fornecedor': (ordem.numero_venda_fornecedor or '') if ordem else '',
         'fornecedor_compra_id': item.fornecedor_id,
         'fornecedor_compra_nome': item.fornecedor.nome if item.fornecedor_id else '',
-        'produto_id': item.produto_id,
-        'produto_nome': item.produto.nome if item.produto_id else '',
+        'produto_original_id': item.produto_id,
+        'produto_original_nome': item.produto.nome if item.produto_id else '',
         'quantidade_item': item.quantidade,
         'compra_data': _data_ordem_iso(ordem) if ordem else None,
         'venda_id_legado': None,
@@ -4711,10 +4722,14 @@ class TerceirizacaoControle(APIView):
         qs = (
             PecaTerceirizada.objects
             .select_related(
+                'produto',
+                'produto__categoria',
                 'compra_produto__produto',
+                'compra_produto__produto__categoria',
                 'compra_produto__fornecedor',
                 'compra_produto__ordem__fornecedor',
                 'item_venda__produto',
+                'item_venda__produto__categoria',
                 'item_venda__venda__cliente',
                 'terceiro',
             )
@@ -4752,7 +4767,10 @@ class TerceirizacaoTerceiroDetalhe(APIView):
             PecaTerceirizada.objects
             .filter(terceiro_id=terceiro_id, compra_produto__isnull=False)
             .select_related(
+                'produto',
+                'produto__categoria',
                 'compra_produto__produto',
+                'compra_produto__produto__categoria',
                 'compra_produto__fornecedor',
                 'compra_produto__ordem__fornecedor',
                 'terceiro',
@@ -5025,7 +5043,33 @@ def _aplicar_retorno_peca(peca: PecaTerceirizada, qtd: int, data_retorno=None):
     return aplicar
 
 
-def _registrar_historico_retorno(request, peca: PecaTerceirizada, quantidade: int, data_retorno, observacao=''):
+def _resolver_produto_recebido(produto_recebido_id, produto_enviado_id=None):
+    """
+    Resolve produto diferente que voltou do terceiro.
+    Retorna (id, nome) ou (None, '') se for o mesmo / inválido / vazio.
+    """
+    if produto_recebido_id in (None, '', 0, '0'):
+        return None, ''
+    try:
+        pid = int(produto_recebido_id)
+    except (TypeError, ValueError):
+        return None, ''
+    if produto_enviado_id is not None and int(produto_enviado_id) == pid:
+        return None, ''
+    prod = Produto.objects.filter(pk=pid).first()
+    if not prod:
+        return None, ''
+    return prod.id, (prod.nome or '')[:255]
+
+
+def _registrar_historico_retorno(
+    request,
+    peca: PecaTerceirizada,
+    quantidade: int,
+    data_retorno,
+    observacao='',
+    produto_recebido_id=None,
+):
     if quantidade <= 0:
         return None
     item = peca.compra_produto
@@ -5035,14 +5079,24 @@ def _registrar_historico_retorno(request, peca: PecaTerceirizada, quantidade: in
     if user is not None and getattr(user, 'is_authenticated', False):
         usuario_nome = (getattr(user, 'get_full_name', lambda: '')() or getattr(user, 'username', '') or '')[:150]
     valor_mo = peca.valor_mao_obra if peca.valor_mao_obra is not None else 0
+    # Produto "do romaneio" na terceirização = efetivo (pode ter sido trocado só nesta aba).
+    enviado_id = peca.produto_id_efetivo
+    enviado_nome = peca.produto_nome_efetivo if enviado_id else (
+        item.produto.nome if item and item.produto_id else ''
+    )
+    if enviado_nome == '?':
+        enviado_nome = ''
+    rec_id, rec_nome = _resolver_produto_recebido(produto_recebido_id, enviado_id)
     return RetornoTerceirizacaoHistorico.objects.create(
         peca=peca,
         terceiro=peca.terceiro,
         terceiro_nome=peca.nome_terceiro_display,
         compra_id=ordem.id if ordem else None,
         numero_venda_fornecedor=(ordem.numero_venda_fornecedor or '') if ordem else '',
-        produto_id=item.produto_id if item else None,
-        produto_nome=(item.produto.nome if item and item.produto_id else ''),
+        produto_id=enviado_id,
+        produto_nome=enviado_nome,
+        produto_recebido_id=rec_id,
+        produto_recebido_nome=rec_nome,
         quantidade=quantidade,
         valor_mao_obra=valor_mo,
         data_retorno=data_retorno or timezone.localdate(),
@@ -5065,6 +5119,10 @@ def _historico_retorno_payload(h: RetornoTerceirizacaoHistorico) -> dict:
     if valor_unit <= 0 and h.peca_id and h.peca is not None:
         valor_unit = float(h.peca.valor_mao_obra or 0)
     qtd = int(h.quantidade or 0)
+    enviado_nome = h.produto_nome or ''
+    recebido_id = h.produto_recebido_id
+    recebido_nome = (h.produto_recebido_nome or '').strip()
+    trocou = bool(recebido_id) and (recebido_id != h.produto_id or (recebido_nome and recebido_nome != enviado_nome))
     return {
         'id': h.id,
         'peca_id': h.peca_id,
@@ -5073,7 +5131,10 @@ def _historico_retorno_payload(h: RetornoTerceirizacaoHistorico) -> dict:
         'compra_id': h.compra_id,
         'numero_venda_fornecedor': h.numero_venda_fornecedor or '',
         'produto_id': h.produto_id,
-        'produto_nome': h.produto_nome or '',
+        'produto_nome': enviado_nome,
+        'produto_recebido_id': recebido_id,
+        'produto_recebido_nome': recebido_nome,
+        'trocou_produto': trocou,
         'quantidade': qtd,
         'valor_mao_obra': valor_unit,
         'valor_mao_obra_total': round(valor_unit * qtd, 2),
@@ -5081,7 +5142,37 @@ def _historico_retorno_payload(h: RetornoTerceirizacaoHistorico) -> dict:
         'observacao': h.observacao or '',
         'criado_em': criado_iso,
         'usuario_nome': h.usuario_nome or '',
+        'pago': bool(h.pago),
+        'pago_em': (
+            timezone.localtime(h.pago_em).isoformat()
+            if h.pago_em
+            else None
+        ),
+        'pago_usuario_nome': h.pago_usuario_nome or '',
     }
+
+
+def _usuario_nome_request(request) -> str:
+    user = getattr(request, 'user', None)
+    if user is not None and getattr(user, 'is_authenticated', False):
+        return (getattr(user, 'get_full_name', lambda: '')() or getattr(user, 'username', '') or '')[:150]
+    return ''
+
+
+def _marcar_historico_pago(qs, pago: bool, usuario_nome: str = ''):
+    """Marca (ou desmarca) retornos como pagos. Retorna quantidade afetada."""
+    now = timezone.now()
+    if pago:
+        return qs.filter(pago=False).update(
+            pago=True,
+            pago_em=now,
+            pago_usuario_nome=(usuario_nome or '')[:150],
+        )
+    return qs.filter(pago=True).update(
+        pago=False,
+        pago_em=None,
+        pago_usuario_nome='',
+    )
 
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -5100,22 +5191,39 @@ class TerceirizacaoHistorico(APIView):
         compra_id = request.GET.get('compra_id')
         if compra_id:
             qs = qs.filter(compra_id=compra_id)
+        peca_id = request.GET.get('peca_id')
+        if peca_id:
+            qs = qs.filter(peca_id=peca_id)
         data_inicio = request.GET.get('data_inicio') or request.GET.get('inicio')
         data_fim = request.GET.get('data_fim') or request.GET.get('fim')
         if data_inicio:
             qs = qs.filter(data_retorno__gte=data_inicio)
         if data_fim:
             qs = qs.filter(data_retorno__lte=data_fim)
+        # Totais de aberto/pago do período ignoram o filtro "pago" da lista.
+        qs_totais = qs
+        pago_param = (request.GET.get('pago') or '').strip().lower()
+        if pago_param in ('1', 'true', 'sim', 'pago'):
+            qs = qs.filter(pago=True)
+        elif pago_param in ('0', 'false', 'nao', 'não', 'aberto', 'em_aberto'):
+            qs = qs.filter(pago=False)
         try:
             limit = int(request.GET.get('limit') or 100)
         except (TypeError, ValueError):
             limit = 100
         limit = max(1, min(limit, 500))
-        itens = [_historico_retorno_payload(h) for h in qs[:limit]]
-        total_qtd = sum(int(i.get('quantidade') or 0) for i in itens)
-        total_mo = round(sum(float(i.get('valor_mao_obra_total') or 0) for i in itens), 2)
+        # O limite vale só para a lista: os totais (valor a pagar) somam todos os retornos.
+        todos_periodo = [_historico_retorno_payload(h) for h in qs_totais]
+        todos = [_historico_retorno_payload(h) for h in qs] if qs is not qs_totais else todos_periodo
+        itens = todos[:limit]
+        em_aberto = [i for i in todos_periodo if not i.get('pago')]
+        pagos = [i for i in todos_periodo if i.get('pago')]
+        qtd_aberto = sum(int(i.get('quantidade') or 0) for i in em_aberto)
+        valor_aberto = round(sum(float(i.get('valor_mao_obra_total') or 0) for i in em_aberto), 2)
+        qtd_pago = sum(int(i.get('quantidade') or 0) for i in pagos)
+        valor_pago = round(sum(float(i.get('valor_mao_obra_total') or 0) for i in pagos), 2)
         por_terceiro = {}
-        for i in itens:
+        for i in em_aberto:
             key = i.get('terceiro_id') or i.get('terceiro_nome') or '—'
             row = por_terceiro.setdefault(key, {
                 'terceiro_id': i.get('terceiro_id'),
@@ -5130,11 +5238,217 @@ class TerceirizacaoHistorico(APIView):
         return Response({
             'itens': itens,
             'resumo': {
-                'quantidade': total_qtd,
-                'valor_mao_obra_total': total_mo,
+                'total_registros': len(todos),
+                'quantidade': qtd_aberto,
+                'valor_mao_obra_total': valor_aberto,
+                'quantidade_em_aberto': qtd_aberto,
+                'valor_em_aberto': valor_aberto,
+                'quantidade_pago': qtd_pago,
+                'valor_pago': valor_pago,
                 'por_terceiro': list(por_terceiro.values()),
             },
         })
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class TerceirizacaoHistoricoMarcarPago(APIView):
+    """
+    Marca retornos como pagos (ou desmarca).
+    - ids: lista de IDs do histórico
+    - compra_id: marca todos os itens daquele romaneio (compra)
+    Opcional: terceiro_id, data_inicio, data_fim para restringir o romaneio.
+    """
+
+    def post(self, request):
+        data = request.data or {}
+        pago = data.get('pago', True)
+        if isinstance(pago, str):
+            pago = pago.strip().lower() in ('1', 'true', 'sim', 'pago', 'yes')
+        else:
+            pago = bool(pago)
+
+        usuario_nome = _usuario_nome_request(request)
+        qs = RetornoTerceirizacaoHistorico.objects.all()
+
+        ids = data.get('ids') or data.get('historico_ids') or []
+        if isinstance(ids, (str, int)):
+            ids = [ids]
+        ids = [int(x) for x in ids if str(x).isdigit() or isinstance(x, int)]
+
+        compra_id = data.get('compra_id')
+        terceiro_id = data.get('terceiro_id')
+        data_inicio = data.get('data_inicio') or data.get('inicio')
+        data_fim = data.get('data_fim') or data.get('fim')
+
+        if ids:
+            qs = qs.filter(id__in=ids)
+        elif compra_id not in (None, ''):
+            try:
+                compra_id = int(compra_id)
+            except (TypeError, ValueError):
+                return Response({'compra_id': ['Inválido']}, status=status.HTTP_400_BAD_REQUEST)
+            if terceiro_id in (None, ''):
+                return Response(
+                    {
+                        'terceiro_id': [
+                            'Obrigatório ao pagar o romaneio inteiro, para não marcar outros terceiros.'
+                        ]
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            qs = qs.filter(compra_id=compra_id, terceiro_id=terceiro_id)
+            if data_inicio:
+                qs = qs.filter(data_retorno__gte=data_inicio)
+            if data_fim:
+                qs = qs.filter(data_retorno__lte=data_fim)
+        else:
+            return Response(
+                {'detail': 'Informe ids ou compra_id (romaneio).'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        afetados = _marcar_historico_pago(qs, pago, usuario_nome)
+        # Se pagou por romaneio, garante que NÃO ficou item do mesmo romaneio (fora do filtro de data) —
+        # quando compra_id foi enviado sem filtro de data, já marcou tudo.
+        # Se veio só ids, e o usuário pediu "pagar romaneio", o front manda compra_id.
+        return Response({
+            'ok': True,
+            'pago': pago,
+            'afetados': afetados,
+            'compra_id': int(compra_id) if compra_id not in (None, '') else None,
+        })
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class TerceirizacaoHistoricoDetail(APIView):
+    """Edita ou remove uma anotação de retorno (corrige quantidade digitada errada)."""
+
+    def patch(self, request, pk):
+        try:
+            h = (
+                RetornoTerceirizacaoHistorico.objects
+                .select_related('peca', 'terceiro')
+                .get(pk=pk)
+            )
+        except RetornoTerceirizacaoHistorico.DoesNotExist:
+            return Response({'detail': 'Não encontrado'}, status=status.HTTP_404_NOT_FOUND)
+
+        data = request.data or {}
+        update_h = []
+
+        if 'quantidade' in data:
+            try:
+                nova_qtd = int(data.get('quantidade'))
+            except (TypeError, ValueError):
+                return Response({'quantidade': ['Inválida']}, status=status.HTTP_400_BAD_REQUEST)
+            if nova_qtd <= 0:
+                return Response(
+                    {'quantidade': ['Deve ser maior que zero. Para zerar, exclua o registro.']},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            antiga = int(h.quantidade or 0)
+            delta = nova_qtd - antiga
+            if delta != 0:
+                peca = h.peca
+                if peca is None:
+                    return Response(
+                        {'detail': 'Não é possível ajustar: a peça vinculada foi removida.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                atual_ret = int(peca.quantidade_retornada or 0)
+                nova_ret = atual_ret + delta
+                if nova_ret < 0:
+                    return Response(
+                        {'quantidade': [
+                            f'Não dá para reduzir tanto. Já retornado na peça: {atual_ret}; '
+                            f'desta anotação: {antiga}.'
+                        ]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if nova_ret > int(peca.quantidade or 0):
+                    max_desta = antiga + max(0, int(peca.quantidade or 0) - atual_ret)
+                    return Response(
+                        {'quantidade': [
+                            f'Passa do enviado nesta peça ({peca.quantidade}). '
+                            f'Máximo nesta anotação: {max_desta}.'
+                        ]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                peca.quantidade_retornada = nova_ret
+                peca.sincronizar_status()
+                peca.save(update_fields=['quantidade_retornada', 'status', 'data_retorno'])
+                h.quantidade = nova_qtd
+                update_h.append('quantidade')
+
+        if 'data_retorno' in data:
+            raw = data.get('data_retorno')
+            if raw in (None, ''):
+                return Response({'data_retorno': ['Obrigatória']}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                if isinstance(raw, date) and not isinstance(raw, datetime):
+                    h.data_retorno = raw
+                else:
+                    h.data_retorno = date.fromisoformat(str(raw)[:10])
+            except (TypeError, ValueError):
+                return Response({'data_retorno': ['Data inválida']}, status=status.HTTP_400_BAD_REQUEST)
+            update_h.append('data_retorno')
+
+        if 'observacao' in data:
+            h.observacao = (str(data.get('observacao') or ''))[:255]
+            update_h.append('observacao')
+
+        if 'produto_recebido_id' in data or 'produto_diferente_id' in data:
+            raw = data.get('produto_recebido_id', data.get('produto_diferente_id'))
+            if raw in (None, '', 0, '0'):
+                h.produto_recebido_id = None
+                h.produto_recebido_nome = ''
+            else:
+                rec_id, rec_nome = _resolver_produto_recebido(raw, h.produto_id)
+                if not rec_id:
+                    return Response(
+                        {'produto_recebido_id': ['Produto recebido inválido.']},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                h.produto_recebido_id = rec_id
+                h.produto_recebido_nome = rec_nome
+            update_h.extend(['produto_recebido_id', 'produto_recebido_nome'])
+
+        if not update_h:
+            return Response({'detail': 'Nada para atualizar'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # dedupe update fields
+        update_h = list(dict.fromkeys(update_h))
+        h.save(update_fields=update_h)
+        _api_log(
+            request,
+            "Editar",
+            "TerceirizacaoHistorico",
+            f"#{h.id} {h.produto_nome} · qtd {h.quantidade} · {h.terceiro_nome}",
+        )
+        return Response(_historico_retorno_payload(h))
+
+    def delete(self, request, pk):
+        try:
+            h = (
+                RetornoTerceirizacaoHistorico.objects
+                .select_related('peca')
+                .get(pk=pk)
+            )
+        except RetornoTerceirizacaoHistorico.DoesNotExist:
+            return Response({'detail': 'Não encontrado'}, status=status.HTTP_404_NOT_FOUND)
+
+        peca = h.peca
+        qtd = int(h.quantidade or 0)
+        if peca is not None and qtd > 0:
+            nova_ret = max(0, int(peca.quantidade_retornada or 0) - qtd)
+            peca.quantidade_retornada = nova_ret
+            peca.sincronizar_status()
+            peca.save(update_fields=['quantidade_retornada', 'status', 'data_retorno'])
+
+        info = f"#{h.id} {h.produto_nome} x{qtd} · {h.terceiro_nome}"
+        h.delete()
+        _api_log(request, "Excluir", "TerceirizacaoHistorico", info)
+        return Response({'ok': True})
 
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -5159,7 +5473,14 @@ class TerceirizacaoRetornar(APIView):
         try:
             peca = (
                 PecaTerceirizada.objects
-                .select_related('compra_produto__produto', 'compra_produto__ordem', 'terceiro')
+                .select_related(
+                    'compra_produto__produto',
+                    'compra_produto__produto__categoria',
+                    'compra_produto__ordem',
+                    'produto',
+                    'produto__categoria',
+                    'terceiro',
+                )
                 .get(pk=peca_id)
             )
         except PecaTerceirizada.DoesNotExist:
@@ -5168,31 +5489,66 @@ class TerceirizacaoRetornar(APIView):
         if not peca.terceiro_id or not peca.compra_produto_id:
             return Response({'error': 'Peça sem terceiro/compra.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        ordem_peca = peca.compra_produto.ordem if peca.compra_produto_id else None
+        if ordem_peca is not None and ordem_peca.cancelada:
+            return Response(
+                {'error': 'Esta peça pertence a uma compra cancelada e não entra no retorno.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         data_ret = _parse_data_request(data.get('data_retorno')) or timezone.localdate()
         observacao = (data.get('observacao') or '').strip()[:255]
-        produto_id = peca.compra_produto.produto_id
+        produto_recebido_raw = data.get('produto_recebido_id')
+        if produto_recebido_raw in (None, '', 0, '0'):
+            produto_recebido_raw = data.get('produto_diferente_id')
+        produto_id = peca.produto_id_efetivo
+        rec_id, rec_nome = _resolver_produto_recebido(produto_recebido_raw, produto_id)
+        if produto_recebido_raw not in (None, '', 0, '0') and not rec_id:
+            return Response(
+                {'produto_recebido_id': ['Produto recebido inválido.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         compra_origem = peca.compra_produto.ordem_id
         disponivel_aqui = peca.quantidade_no_terceiro
 
-        # Outras peças do mesmo produto no mesmo terceiro, ainda com saldo
-        outras = list(
+        # Outras peças do mesmo produto efetivo no mesmo terceiro, ainda com saldo
+        # (ignora compras canceladas — alinhado ao board da terceirização).
+        candidatas = list(
             PecaTerceirizada.objects
             .filter(
                 terceiro_id=peca.terceiro_id,
-                compra_produto__produto_id=produto_id,
                 compra_produto__isnull=False,
             )
+            .filter(
+                Q(compra_produto__ordem__isnull=True) | Q(compra_produto__ordem__cancelada=False)
+            )
             .exclude(pk=peca.pk)
-            .select_related('compra_produto__ordem', 'compra_produto__produto')
+            .select_related(
+                'compra_produto__ordem',
+                'compra_produto__produto',
+                'compra_produto__produto__categoria',
+                'produto',
+                'produto__categoria',
+            )
             .order_by('data_envio', 'id')
         )
-        outras = [o for o in outras if o.quantidade_no_terceiro > 0]
+        outras = [
+            o for o in candidatas
+            if o.quantidade_no_terceiro > 0 and o.produto_id_efetivo == produto_id
+        ]
         total_outros = sum(o.quantidade_no_terceiro for o in outras)
         total_disp = disponivel_aqui + total_outros
 
         avisos = []
         distribuicao = []
         restante = qtd
+
+        if rec_id and rec_nome:
+            avisos.append(
+                f'Produto diferente: no terceiro estava '
+                f'"{peca.produto_nome_efetivo}", voltou "{rec_nome}". '
+                f'O saldo no terceiro baixa o item da lista.'
+            )
 
         if qtd > disponivel_aqui:
             avisos.append(
@@ -5204,12 +5560,15 @@ class TerceirizacaoRetornar(APIView):
         aplicado_aqui = _aplicar_retorno_peca(peca, restante, data_ret)
         restante -= aplicado_aqui
         if aplicado_aqui:
-            _registrar_historico_retorno(request, peca, aplicado_aqui, data_ret, observacao)
+            _registrar_historico_retorno(
+                request, peca, aplicado_aqui, data_ret, observacao, produto_recebido_id=rec_id
+            )
             distribuicao.append({
                 'peca_id': peca.id,
                 'compra_id': compra_origem,
                 'quantidade': aplicado_aqui,
-                'produto_nome': peca.compra_produto.produto.nome if peca.compra_produto.produto_id else '',
+                'produto_nome': peca.produto_nome_efetivo,
+                'produto_recebido_nome': rec_nome or None,
             })
 
         # 2) excedente → outros romaneios do mesmo produto
@@ -5223,12 +5582,15 @@ class TerceirizacaoRetornar(APIView):
                 aplicado = _aplicar_retorno_peca(o, restante, data_ret)
                 if aplicado:
                     restante -= aplicado
-                    _registrar_historico_retorno(request, o, aplicado, data_ret, observacao)
+                    _registrar_historico_retorno(
+                        request, o, aplicado, data_ret, observacao, produto_recebido_id=rec_id
+                    )
                     distribuicao.append({
                         'peca_id': o.id,
                         'compra_id': o.compra_produto.ordem_id if o.compra_produto_id else None,
                         'quantidade': aplicado,
-                        'produto_nome': o.compra_produto.produto.nome if o.compra_produto.produto_id else '',
+                        'produto_nome': o.produto_nome_efetivo,
+                        'produto_recebido_nome': rec_nome or None,
                     })
 
         excedente = max(0, restante)
@@ -5275,10 +5637,14 @@ class TerceirizacaoDetail(APIView):
         return (
             PecaTerceirizada.objects
             .select_related(
+                'produto',
+                'produto__categoria',
                 'compra_produto__produto',
+                'compra_produto__produto__categoria',
                 'compra_produto__fornecedor',
                 'compra_produto__ordem__fornecedor',
                 'item_venda__produto',
+                'item_venda__produto__categoria',
                 'item_venda__venda__cliente',
                 'terceiro',
             )
@@ -5293,6 +5659,32 @@ class TerceirizacaoDetail(APIView):
 
         data = request.data or {}
         update_fields = []
+
+        # Troca o produto só na terceirização (lista + estoque no terceiro), sem mudar a compra.
+        if 'produto_id' in data:
+            raw = data.get('produto_id')
+            if raw in (None, '', 0, '0'):
+                peca.produto = None
+                update_fields.append('produto')
+            else:
+                try:
+                    pid = int(raw)
+                except (TypeError, ValueError):
+                    return Response({'produto_id': ['Inválido.']}, status=status.HTTP_400_BAD_REQUEST)
+                prod = Produto.objects.filter(pk=pid).first()
+                if not prod:
+                    return Response({'produto_id': ['Produto não encontrado.']}, status=status.HTTP_400_BAD_REQUEST)
+                original_id = None
+                if peca.compra_produto_id and peca.compra_produto:
+                    original_id = peca.compra_produto.produto_id
+                elif peca.item_venda_id and peca.item_venda:
+                    original_id = peca.item_venda.produto_id
+                # Se escolheu o mesmo da compra, limpa o override
+                if original_id is not None and int(original_id) == pid:
+                    peca.produto = None
+                else:
+                    peca.produto = prod
+                update_fields.append('produto')
 
         # Marcar o que o terceiro trouxe (retorno parcial ou total) — preferir /retornar/ para distribuição
         if 'retornar_quantidade' in data or 'quantidade_retornada' in data:
@@ -5386,6 +5778,8 @@ class TerceirizacaoDetail(APIView):
                 "Terceirizacao",
                 f"Peça terceirizada #{pk} atualizada ({', '.join(update_fields)})",
             )
+            # Recarrega com produto efetivo (override) para o romaneio na terceirização.
+            peca = self.get_object(pk)
 
         return Response(_peca_terceirizada_payload(peca))
 

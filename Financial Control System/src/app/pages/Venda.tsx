@@ -59,21 +59,27 @@ function produtoRotulo(p: { nome?: string; id?: number | string }, nomesDuplicad
   return base;
 }
 
-function precoUniProdutoVenda(p: {
-  preco_venda?: number | string | null;
-  precoInicial?: number | string | null;
-} | null | undefined): string {
-  if (!p) return "";
-  const preco = p.preco_venda ?? p.precoInicial;
-  return preco != null && preco !== "" ? String(preco) : "";
-}
 import {
   formatDateOnly,
   parseDateOnlyToTime,
   parseLancamentoToTime,
   getTodayLocalISO,
   formatCurrencyBrl,
+  formatDecimalInput,
+  parsePrecoDecimal,
+  parseQtdInteira,
 } from "../lib/format";
+
+function precoUniProdutoVenda(p: {
+  preco_venda?: number | string | null;
+  precoInicial?: number | string | null;
+} | null | undefined): string {
+  if (!p) return "";
+  const preco = p.preco_venda ?? p.precoInicial;
+  if (preco == null || preco === "") return "";
+  const n = parsePrecoDecimal(preco);
+  return Number.isFinite(n) ? formatDecimalInput(n) : String(preco);
+}
 import { useAuth } from "../contexts/AuthContext";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "../components/ui/dialog";
 import { Checkbox } from "../components/ui/checkbox";
@@ -420,20 +426,22 @@ export function Venda() {
 
   const salvarEdicaoItem = () => {
     if (!editingItemId) return;
-    const qtd = parseFloat(editQtd.replace(",", "."));
-    if (isNaN(qtd) || qtd <= 0) {
+    const qtd = parseQtdInteira(editQtd);
+    if (qtd === null) {
       toast.error("Quantidade deve ser válida");
       return;
     }
     const precoStr = editPreco.trim();
-    const preco = parseFloat(precoStr.replace(",", "."));
+    const preco = parsePrecoDecimal(precoStr);
     if (!precoStr || isNaN(preco) || preco <= 0) {
       toast.error("Informe um preço unitário válido");
       return;
     }
     setItensForm((prev) =>
       prev.map((i) =>
-        i.id === editingItemId ? { ...i, quantidade: editQtd.trim(), precoUnitario: precoStr } : i
+        i.id === editingItemId
+          ? { ...i, quantidade: String(qtd), precoUnitario: formatDecimalInput(preco) }
+          : i
       )
     );
     setEditingItemId(null);
@@ -451,7 +459,7 @@ export function Venda() {
   const iniciarEdicaoItemVenda = (item: any) => {
     setEditingVendaItemId(item.id);
     setEditVendaQtd(String(item.quantidade ?? ""));
-    setEditVendaPreco(String(item.preco_unitario ?? ""));
+    setEditVendaPreco(formatDecimalInput(Number(item.preco_unitario ?? 0)));
   };
 
   const cancelarEdicaoItemVenda = () => {
@@ -466,9 +474,9 @@ export function Venda() {
       return;
     }
     if (!editingVendaItemId) return;
-    const qtd = parseInt(editVendaQtd, 10);
-    const preco = parseFloat(editVendaPreco.replace(",", "."));
-    if (isNaN(qtd) || qtd <= 0) {
+    const qtd = parseQtdInteira(editVendaQtd);
+    const preco = parsePrecoDecimal(editVendaPreco);
+    if (qtd === null) {
       toast.error("Quantidade inválida");
       return;
     }
@@ -734,15 +742,15 @@ export function Venda() {
       toast.error("Selecione produto e quantidade");
       return;
     }
-    const qtd = parseInt(addItemQuantidade, 10);
-    if (isNaN(qtd) || qtd <= 0) {
+    const qtd = parseQtdInteira(addItemQuantidade);
+    if (qtd === null) {
       toast.error("Quantidade inválida");
       return;
     }
 
     let precoNumber: number;
     if (isChefe) {
-      precoNumber = parseFloat(addItemPreco.replace(",", "."));
+      precoNumber = parsePrecoDecimal(addItemPreco);
       if (isNaN(precoNumber) || precoNumber <= 0) {
         toast.error("Informe o preço unitário do produto");
         return;
@@ -870,8 +878,8 @@ export function Venda() {
       .filter(([, list]) => list.length > 0);
   }, [produtosAgrupados, addItemPickerQuery, nomesProdutoDuplicados]);
   const precoNum = precoUnitario
-    ? parseFloat(precoUnitario.replace(",", "."))
-    : (produtoSelecionado?.preco_venda ?? produtoSelecionado?.precoInicial ?? 0);
+    ? parsePrecoDecimal(precoUnitario)
+    : Number(produtoSelecionado?.preco_venda ?? produtoSelecionado?.precoInicial ?? 0);
 
   const adicionarItemNaLista = async () => {
     if (!produtoId || !quantidade) {
@@ -879,8 +887,8 @@ export function Venda() {
       return;
     }
 
-    const qtd = parseInt(quantidade, 10);
-    if (isNaN(qtd) || qtd <= 0) {
+    const qtd = parseQtdInteira(quantidade);
+    if (qtd === null) {
       toast.error("Quantidade inválida");
       return;
     }
@@ -912,8 +920,8 @@ export function Venda() {
       {
         id: `${Date.now()}-${prev.length}`,
         produtoId,
-        quantidade,
-        precoUnitario: String(precoParaItem),
+        quantidade: String(qtd),
+        precoUnitario: formatDecimalInput(precoParaItem),
       },
     ]);
 
@@ -927,9 +935,9 @@ export function Venda() {
   };
 
   const totalItensForm = itensForm.reduce((acc, item) => {
-    const qtd = parseFloat(item.quantidade.replace(",", "."));
-    const preco = parseFloat(item.precoUnitario.replace(",", "."));
-    if (isNaN(qtd) || isNaN(preco)) return acc;
+    const qtd = parseQtdInteira(item.quantidade) ?? 0;
+    const preco = parsePrecoDecimal(item.precoUnitario);
+    if (!qtd || isNaN(preco)) return acc;
     return acc + qtd * preco;
   }, 0);
 
@@ -954,11 +962,12 @@ export function Venda() {
 
     const itensPayload = itensForm.map((item) => {
       const prod = produtos.find((p: any) => String(p.id) === item.produtoId);
-      const preco = item.precoUnitario
-        ? parseFloat(item.precoUnitario.replace(",", "."))
-        : (prod?.preco_venda ?? prod?.precoInicial ?? 0);
+      const precoParsed = item.precoUnitario ? parsePrecoDecimal(item.precoUnitario) : NaN;
+      const preco = Number.isFinite(precoParsed) && precoParsed > 0
+        ? precoParsed
+        : Number(prod?.preco_venda ?? prod?.precoInicial ?? 0);
 
-      const qtd = parseInt(item.quantidade, 10);
+      const qtd = parseQtdInteira(item.quantidade) ?? 0;
 
       return {
         produto: Number(item.produtoId),
@@ -1302,9 +1311,11 @@ export function Venda() {
                     <TableBody>
                       {itensForm.map((item) => {
                         const produto = produtos.find((p: any) => String(p.id) === item.produtoId);
-                        const qtdItem = parseFloat(item.quantidade.replace(",", "."));
-                        const precoItem = parseFloat(item.precoUnitario.replace(",", "."));
+                        const qtdItem = parseQtdInteira(item.quantidade) ?? 0;
+                        const precoItem = parsePrecoDecimal(item.precoUnitario);
                         const isEditing = editingItemId === item.id;
+                        const totalEdit =
+                          (parseQtdInteira(editQtd) ?? 0) * (parsePrecoDecimal(editPreco) || 0);
                         return (
                           <TableRow key={item.id} className={isEditing ? "bg-primary/5 border-l-2 border-l-primary" : ""}>
                             <TableCell className="align-middle truncate">
@@ -1336,11 +1347,7 @@ export function Venda() {
                                 )}
                                 {isChefe && (
                                   <TableCell className="text-right align-middle tabular-nums">
-                                    {formatCurrencyBrl(
-                                      !isNaN(parseFloat(editQtd.replace(",", ".")) * parseFloat(editPreco.replace(",", ".")))
-                                        ? parseFloat(editQtd.replace(",", ".")) * parseFloat(editPreco.replace(",", "."))
-                                        : 0
-                                    )}
+                                    {formatCurrencyBrl(Number.isFinite(totalEdit) ? totalEdit : 0)}
                                   </TableCell>
                                 )}
                                 <TableCell className="text-right align-middle py-2">
@@ -1727,9 +1734,9 @@ export function Venda() {
                         <TableCell className="text-right tabular-nums">
                           {editingVendaItemId === item.id
                             ? (() => {
-                                const q = parseInt(editVendaQtd, 10);
-                                const p = parseFloat(String(editVendaPreco).replace(",", "."));
-                                if (!Number.isFinite(q) || !Number.isFinite(p)) return "—";
+                                const q = parseQtdInteira(editVendaQtd);
+                                const p = parsePrecoDecimal(editVendaPreco);
+                                if (q === null || !Number.isFinite(p)) return "—";
                                 return formatCurrencyBrl(q * p);
                               })()
                             : formatCurrencyBrl(item.quantidade * item.preco_unitario)}

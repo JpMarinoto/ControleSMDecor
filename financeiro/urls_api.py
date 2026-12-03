@@ -84,6 +84,8 @@ urlpatterns = [
     path('terceirizacao/marcar/', views_api.TerceirizacaoMarcar.as_view()),
     path('terceirizacao/retornar/', views_api.TerceirizacaoRetornar.as_view()),
     path('terceirizacao/historico/', views_api.TerceirizacaoHistorico.as_view()),
+    path('terceirizacao/historico/marcar-pago/', views_api.TerceirizacaoHistoricoMarcarPago.as_view()),
+    path('terceirizacao/historico/<int:pk>/', views_api.TerceirizacaoHistoricoDetail.as_view()),
     path('terceirizacao/terceiro/<int:terceiro_id>/', views_api.TerceirizacaoTerceiroDetalhe.as_view()),
     path('terceirizacao/compra/<int:compra_id>/', views_api.TerceirizacaoCompraItens.as_view()),
     path('terceirizacao/<int:pk>/', views_api.TerceirizacaoDetail.as_view()),

@@ -220,6 +220,16 @@ class PecaTerceirizada(models.Model):
         null=True,
         blank=True,
     )
+    # Só na terceirização: troca o SKU exibido/estocado no terceiro sem alterar a compra.
+    produto = models.ForeignKey(
+        'Produto',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='pecas_terceirizadas',
+        verbose_name='Produto na terceirização',
+        help_text='Se preenchido, substitui o produto da compra só neste controle (ex.: 45x10 → 40x10).',
+    )
     quantidade = models.PositiveIntegerField(default=1, verbose_name='Qtd enviada')
     quantidade_retornada = models.PositiveIntegerField(
         default=0,
@@ -260,9 +270,7 @@ class PecaTerceirizada(models.Model):
         ordering = ['-data_envio', '-id']
 
     def __str__(self):
-        item = self.compra_produto or self.item_venda
-        prod = getattr(item, 'produto', None) if item else None
-        nome = getattr(prod, 'nome', '?')
+        nome = self.produto_nome_efetivo
         return f"{nome} x{self.quantidade} ({self.get_status_display()})"
 
     @property
@@ -274,6 +282,26 @@ class PecaTerceirizada(models.Model):
         if self.terceiro_id:
             return self.terceiro.nome
         return (self.terceiro_nome or '').strip() or '—'
+
+    @property
+    def produto_efetivo(self):
+        """Produto usado na terceirização (override ou o da compra/venda)."""
+        if self.produto_id:
+            return self.produto
+        item = self.compra_produto or self.item_venda
+        return getattr(item, 'produto', None) if item else None
+
+    @property
+    def produto_id_efetivo(self):
+        pe = self.produto_efetivo
+        return pe.id if pe is not None else None
+
+    @property
+    def produto_nome_efetivo(self):
+        pe = self.produto_efetivo
+        if pe is not None:
+            return pe.nome or '?'
+        return '?'
 
     def sincronizar_status(self):
         """Atualiza status conforme qtd ainda no terceiro."""
@@ -308,6 +336,9 @@ class RetornoTerceirizacaoHistorico(models.Model):
     numero_venda_fornecedor = models.CharField(max_length=64, blank=True, default='')
     produto_id = models.PositiveIntegerField(null=True, blank=True)
     produto_nome = models.CharField(max_length=255, blank=True)
+    # Quando o terceiro devolve outro SKU (ex.: enviou 45x10, voltou 40x10).
+    produto_recebido_id = models.PositiveIntegerField(null=True, blank=True)
+    produto_recebido_nome = models.CharField(max_length=255, blank=True, default='')
     quantidade = models.PositiveIntegerField()
     valor_mao_obra = models.DecimalField(
         max_digits=12, decimal_places=4, default=0,
@@ -317,6 +348,9 @@ class RetornoTerceirizacaoHistorico(models.Model):
     observacao = models.CharField(max_length=255, blank=True)
     criado_em = models.DateTimeField(auto_now_add=True)
     usuario_nome = models.CharField(max_length=150, blank=True)
+    pago = models.BooleanField(default=False, db_index=True)
+    pago_em = models.DateTimeField(null=True, blank=True)
+    pago_usuario_nome = models.CharField(max_length=150, blank=True)
 
     class Meta:
         verbose_name = 'Histórico retorno terceirização'

@@ -1,9 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
-import { SearchableSelect } from "../components/SearchableSelect";
+import { SearchableSelect, normalizeSearchText } from "../components/SearchableSelect";
 import { Button } from "../components/ui/button";
-import { Card, CardContent } from "../components/ui/card";
 import { Checkbox } from "../components/ui/checkbox";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -24,30 +23,17 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-  AlertDialogTrigger,
 } from "../components/ui/alert-dialog";
-import {
-  Factory,
-  Plus,
-  Undo2,
-  Trash2,
-  Pencil,
-  CheckCircle2,
-  AlertTriangle,
-  PackageCheck,
-  ClipboardList,
-  History,
-  PackagePlus,
-  CalendarRange,
-  Filter,
-  Package,
-  ChevronDown,
-  ChevronRight,
-  Boxes,
-} from "lucide-react";
+import { AlertTriangle, ChevronRight, MoreHorizontal, RefreshCw, Search } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "../components/ui/utils";
 import { Progress } from "../components/ui/progress";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "../components/ui/dropdown-menu";
 import {
   Sheet,
   SheetContent,
@@ -77,6 +63,11 @@ type PecaRomaneio = {
   id: number;
   produto_id?: number;
   produto_nome: string;
+  produto_original_id?: number | null;
+  produto_original_nome?: string;
+  produto_alterado?: boolean;
+  categoria_id?: number | null;
+  categoria_nome?: string;
   quantidade: number;
   quantidade_retornada: number;
   quantidade_no_terceiro: number;
@@ -200,6 +191,9 @@ type HistoricoItem = {
   numero_venda_fornecedor: string;
   produto_id: number | null;
   produto_nome: string;
+  produto_recebido_id?: number | null;
+  produto_recebido_nome?: string;
+  trocou_produto?: boolean;
   quantidade: number;
   valor_mao_obra?: number;
   valor_mao_obra_total?: number;
@@ -207,11 +201,19 @@ type HistoricoItem = {
   observacao: string;
   criado_em: string | null;
   usuario_nome: string;
+  pago?: boolean;
+  pago_em?: string | null;
+  pago_usuario_nome?: string;
 };
 
 type HistoricoResumo = {
+  total_registros?: number;
   quantidade: number;
   valor_mao_obra_total: number;
+  quantidade_em_aberto?: number;
+  valor_em_aberto?: number;
+  quantidade_pago?: number;
+  valor_pago?: number;
   por_terceiro: {
     terceiro_id: number | null;
     terceiro_nome: string;
@@ -220,33 +222,56 @@ type HistoricoResumo = {
   }[];
 };
 
-type PecaPendenteOpcao = {
-  peca_id: number;
-  terceiro_id: number;
-  terceiro_nome: string;
-  compra_id: number | null;
-  romaneio_label: string;
-  produto_nome: string;
-  quantidade_no_terceiro: number;
-  valor_mao_obra: number;
-};
+/** "23 a 29/11" no mesmo mês; "30/11 a 06/12" entre meses; datas completas entre anos. */
+function formatPeriodo(inicio: string, fim: string) {
+  if (!inicio || !fim) return "período";
+  const [anoI, mesI, diaI] = inicio.split("-");
+  const [anoF, mesF, diaF] = fim.split("-");
+  if (inicio === fim) return `${diaI}/${mesI}`;
+  if (anoI !== anoF) return `${formatDateBr(inicio)} a ${formatDateBr(fim)}`;
+  if (mesI === mesF) return `${diaI} a ${diaF}/${mesF}`;
+  return `${diaI}/${mesI} a ${diaF}/${mesF}`;
+}
+
+function parseQtdInput(raw: string): number {
+  const q = parseInt(String(raw).replace(/\D/g, ""), 10);
+  return Number.isFinite(q) ? q : 0;
+}
+
+function numeroRomaneio(r: RomaneioGrupo) {
+  return r.numero_venda_fornecedor?.trim() || (r.compra_id != null ? String(r.compra_id) : "sem número");
+}
+
+function romaneioCombinaBusca(r: RomaneioGrupo, q: string) {
+  const texto = [
+    numeroRomaneio(r),
+    r.compra_id != null ? `#${r.compra_id}` : "",
+    r.fornecedor_compra_nome,
+    ...r.pecas.flatMap((p) => [p.produto_nome, p.produto_original_nome || "", p.categoria_nome || ""]),
+  ].join(" ");
+  return normalizeSearchText(texto).includes(q);
+}
 
 export function Terceirizacao() {
   const [compras, setCompras] = useState<CompraResumo[]>([]);
   const [terceiros, setTerceiros] = useState<{ id: number; nome: string }[]>([]);
   const [detalhes, setDetalhes] = useState<Record<number, DetalheTerceiro>>({});
+  const [carregandoInicio, setCarregandoInicio] = useState(true);
   const [loadingBoard, setLoadingBoard] = useState(false);
+
+  const [busca, setBusca] = useState("");
   const [ocultarVazios, setOcultarVazios] = useState(false);
+  const [selecionadoId, setSelecionadoId] = useState<number | null>(null);
+  const [mostrarEstoque, setMostrarEstoque] = useState(false);
   const [mostrarConcluidos, setMostrarConcluidos] = useState(false);
-  const [filtroTerceiroId, setFiltroTerceiroId] = useState("all");
-  const [filtroRomaneioKey, setFiltroRomaneioKey] = useState("all");
+  const painelRef = useRef<HTMLElement>(null);
+
   const semana = useMemo(() => getSemanaAtualISO(), []);
   const [periodoInicio, setPeriodoInicio] = useState(semana.inicio);
   const [periodoFim, setPeriodoFim] = useState(semana.fim);
-  const [periodoItens, setPeriodoItens] = useState<HistoricoItem[]>([]);
+  const periodoValido = !!periodoInicio && !!periodoFim && periodoInicio <= periodoFim;
   const [periodoResumo, setPeriodoResumo] = useState<HistoricoResumo | null>(null);
-  const [periodoLoading, setPeriodoLoading] = useState(false);
-  const [periodoBuscado, setPeriodoBuscado] = useState(false);
+  const resumoReq = useRef(0);
 
   const [terceiroId, setTerceiroId] = useState("");
   const [addOpen, setAddOpen] = useState(false);
@@ -266,33 +291,47 @@ export function Terceirizacao() {
   const [loadingCompra, setLoadingCompra] = useState(false);
   const [salvando, setSalvando] = useState(false);
 
-  const [retornoOpen, setRetornoOpen] = useState(false);
-  const [retornoTerceiroId, setRetornoTerceiroId] = useState<number | null>(null);
-  const [retornoPeca, setRetornoPeca] = useState<PecaRomaneio | null>(null);
+  const [retornoPecaId, setRetornoPecaId] = useState<number | null>(null);
   const [retornoQtd, setRetornoQtd] = useState("");
+  const [retornoData, setRetornoData] = useState(getTodayLocalISO());
+  const [retornoObs, setRetornoObs] = useState("");
+  const [produtosOpts, setProdutosOpts] = useState<{ id: string; label: string; searchText?: string }[]>([]);
   const [editMoOpen, setEditMoOpen] = useState(false);
   const [editMoPeca, setEditMoPeca] = useState<PecaRomaneio | null>(null);
   const [editMoValor, setEditMoValor] = useState("");
+  const [editProdOpen, setEditProdOpen] = useState(false);
+  const [editProdPeca, setEditProdPeca] = useState<PecaRomaneio | null>(null);
+  const [editProdId, setEditProdId] = useState("");
+  const [editProdSalvando, setEditProdSalvando] = useState(false);
+  const [removerAlvo, setRemoverAlvo] = useState<{ peca: PecaRomaneio; romaneio: string } | null>(null);
   const [acaoId, setAcaoId] = useState<number | null>(null);
 
-  const [rapidoOpen, setRapidoOpen] = useState(false);
-  const [rapidoTerceiroId, setRapidoTerceiroId] = useState("");
-  const [rapidoRomaneioKey, setRapidoRomaneioKey] = useState("");
-  const [rapidoPecaId, setRapidoPecaId] = useState("");
-  const [rapidoQtd, setRapidoQtd] = useState("");
-  const [rapidoData, setRapidoData] = useState(getTodayLocalISO());
-  const [rapidoObs, setRapidoObs] = useState("");
-  const [rapidoSalvando, setRapidoSalvando] = useState(false);
-
   const [historicoOpen, setHistoricoOpen] = useState(false);
+  const [historicoTerceiroId, setHistoricoTerceiroId] = useState("all");
+  const [historicoRomaneioKey, setHistoricoRomaneioKey] = useState("all");
   const [historico, setHistorico] = useState<HistoricoItem[]>([]);
   const [historicoResumo, setHistoricoResumo] = useState<HistoricoResumo | null>(null);
   const [historicoLoading, setHistoricoLoading] = useState(false);
-  const [estoqueExpandido, setEstoqueExpandido] = useState<Record<number, boolean>>({});
+  const [historicoSelecionados, setHistoricoSelecionados] = useState<Record<number, boolean>>({});
+  const [historicoFiltroPago, setHistoricoFiltroPago] = useState<"all" | "aberto" | "pago">("aberto");
+  const [marcandoPago, setMarcandoPago] = useState(false);
+  const [confirmarPagarRomaneioId, setConfirmarPagarRomaneioId] = useState<number | null>(null);
+  const [editHistOpen, setEditHistOpen] = useState(false);
+  const [editHistItem, setEditHistItem] = useState<HistoricoItem | null>(null);
+  const [editHistQtd, setEditHistQtd] = useState("");
+  const [editHistData, setEditHistData] = useState(getTodayLocalISO());
+  const [editHistObs, setEditHistObs] = useState("");
+  const [editHistSalvando, setEditHistSalvando] = useState(false);
+  const [editHistLista, setEditHistLista] = useState<HistoricoItem[]>([]);
+  const [escolhendoHistOpen, setEscolhendoHistOpen] = useState(false);
+  const [carregandoHistPeca, setCarregandoHistPeca] = useState(false);
+  const historicoReq = useRef(0);
+  const boardReq = useRef(0);
 
   const carregarBoard = useCallback(async (lista: { id: number; nome: string }[]) => {
+    const req = ++boardReq.current;
     if (lista.length === 0) {
-      setDetalhes({});
+      if (req === boardReq.current) setDetalhes({});
       return;
     }
     setLoadingBoard(true);
@@ -307,26 +346,301 @@ export function Terceirizacao() {
           }
         })
       );
+      if (req !== boardReq.current) return;
       const map: Record<number, DetalheTerceiro> = {};
       for (const row of results) {
         if (row) map[row[0]] = row[1];
       }
       setDetalhes(map);
+      if (results.some((row) => row === null)) {
+        toast.error("Alguns terceiros não carregaram. Clique em Atualizar.");
+      }
     } finally {
-      setLoadingBoard(false);
+      if (req === boardReq.current) setLoadingBoard(false);
     }
   }, []);
 
   useEffect(() => {
-    Promise.all([api.getCompras().catch(() => []), api.getFornecedores().catch(() => [])]).then(([cs, fs]) => {
-      setCompras((Array.isArray(cs) ? cs : []).filter((c: CompraResumo) => !c.cancelada && isOrdemCompraId(c.id)));
-      const ts = (Array.isArray(fs) ? fs : [])
-        .filter((f: { eh_terceiro?: boolean; ativo?: boolean }) => f.eh_terceiro && f.ativo !== false)
-        .map((f: { id: number; nome: string }) => ({ id: f.id, nome: f.nome }));
-      setTerceiros(ts);
-      carregarBoard(ts);
-    });
+    Promise.all([
+      api.getCompras().catch(() => []),
+      api.getFornecedores().catch(() => []),
+      api.getProdutos().catch(() => []),
+    ])
+      .then(([cs, fs, ps]) => {
+        setCompras((Array.isArray(cs) ? cs : []).filter((c: CompraResumo) => !c.cancelada && isOrdemCompraId(c.id)));
+        const ts = (Array.isArray(fs) ? fs : [])
+          .filter((f: { eh_terceiro?: boolean; ativo?: boolean }) => f.eh_terceiro && f.ativo !== false)
+          .map((f: { id: number; nome: string }) => ({ id: f.id, nome: f.nome }));
+        setTerceiros(ts);
+        setProdutosOpts(
+          (Array.isArray(ps) ? ps : [])
+            .filter((p: { ativo?: boolean; id?: number; nome?: string }) => p.ativo !== false && p.id != null)
+            .map((p: { id: number; nome?: string }) => ({
+              id: String(p.id),
+              label: p.nome || `Produto #${p.id}`,
+              searchText: p.nome || "",
+            }))
+            .sort((a, b) => a.label.localeCompare(b.label, "pt-BR"))
+        );
+        return carregarBoard(ts);
+      })
+      .finally(() => setCarregandoInicio(false));
   }, [carregarBoard]);
+
+  /** Total a pagar do período, de todos os terceiros (independe dos filtros do histórico). */
+  const carregarResumo = useCallback(async () => {
+    const req = ++resumoReq.current;
+    setPeriodoResumo(null);
+    if (!periodoValido) return;
+    try {
+      const data = await api.getTerceirizacaoHistorico({
+        limit: 500,
+        data_inicio: periodoInicio,
+        data_fim: periodoFim,
+      });
+      if (req === resumoReq.current) setPeriodoResumo(data.resumo as HistoricoResumo);
+    } catch {
+      if (req === resumoReq.current) toast.error("Não foi possível calcular o valor a pagar.");
+    }
+  }, [periodoInicio, periodoFim, periodoValido]);
+
+  useEffect(() => {
+    if (terceiros.length > 0) void carregarResumo();
+  }, [terceiros.length, carregarResumo]);
+
+  const atualizarTudo = () => Promise.all([carregarBoard(terceiros), carregarResumo()]);
+
+  const carregarHistorico = useCallback(async () => {
+    const req = ++historicoReq.current;
+    if (!periodoValido) {
+      setHistorico([]);
+      setHistoricoResumo(null);
+      setHistoricoLoading(false);
+      return;
+    }
+    setHistoricoLoading(true);
+    try {
+      const data = await api.getTerceirizacaoHistorico({
+        limit: 500,
+        data_inicio: periodoInicio,
+        data_fim: periodoFim,
+        terceiro_id: historicoTerceiroId !== "all" ? historicoTerceiroId : undefined,
+        compra_id: historicoRomaneioKey !== "all" ? historicoRomaneioKey : undefined,
+        pago: historicoFiltroPago === "all" ? undefined : historicoFiltroPago,
+      });
+      if (req !== historicoReq.current) return;
+      const itens = (data.itens || []) as HistoricoItem[];
+      setHistorico(itens);
+      setHistoricoResumo(data.resumo as HistoricoResumo);
+      // Em aberto: marca tudo. Em pagos/todos: começa sem seleção.
+      const sel: Record<number, boolean> = {};
+      for (const h of itens) {
+        sel[h.id] = historicoFiltroPago === "aberto" ? !h.pago : false;
+      }
+      setHistoricoSelecionados(sel);
+    } catch {
+      if (req !== historicoReq.current) return;
+      toast.error("Erro ao carregar histórico.");
+      setHistorico([]);
+      setHistoricoResumo(null);
+      setHistoricoSelecionados({});
+    } finally {
+      if (req === historicoReq.current) setHistoricoLoading(false);
+    }
+  }, [periodoInicio, periodoFim, periodoValido, historicoTerceiroId, historicoRomaneioKey, historicoFiltroPago]);
+
+  useEffect(() => {
+    if (historicoOpen) void carregarHistorico();
+  }, [historicoOpen, carregarHistorico]);
+
+  const abrirHistorico = (tid: string) => {
+    setHistoricoTerceiroId(tid);
+    setHistoricoRomaneioKey("all");
+    setHistoricoFiltroPago("aberto");
+    setHistoricoSelecionados({});
+    setHistoricoOpen(true);
+  };
+
+  const historicoSelecao = useMemo(() => {
+    let qtd = 0;
+    let valor = 0;
+    let n = 0;
+    const ids: number[] = [];
+    const compraIds = new Set<number>();
+    let temAberto = false;
+    let temPago = false;
+    for (const h of historico) {
+      if (!historicoSelecionados[h.id]) continue;
+      n += 1;
+      ids.push(h.id);
+      qtd += Number(h.quantidade || 0);
+      valor += Number(h.valor_mao_obra_total ?? (h.valor_mao_obra || 0) * h.quantidade);
+      if (h.compra_id != null) compraIds.add(h.compra_id);
+      if (h.pago) temPago = true;
+      else temAberto = true;
+    }
+    return {
+      itens: n,
+      ids,
+      quantidade: qtd,
+      valor: Math.round(valor * 100) / 100,
+      todos: historico.length > 0 && n === historico.length,
+      alguns: n > 0 && n < historico.length,
+      compraIds: [...compraIds],
+      temAberto,
+      temPago,
+    };
+  }, [historico, historicoSelecionados]);
+
+  const marcarTodosHistorico = (marcado: boolean) => {
+    const next: Record<number, boolean> = {};
+    for (const h of historico) next[h.id] = marcado;
+    setHistoricoSelecionados(next);
+  };
+
+  const marcarSelecionadosPago = async (pago: boolean) => {
+    if (historicoSelecao.ids.length === 0) {
+      toast.error("Selecione ao menos um retorno.");
+      return;
+    }
+    setMarcandoPago(true);
+    try {
+      const res = await api.marcarTerceirizacaoHistoricoPago({
+        ids: historicoSelecao.ids,
+        pago,
+      });
+      toast.success(
+        pago
+          ? `${res.afetados} retorno(s) marcado(s) como pago.`
+          : `${res.afetados} retorno(s) voltaram para em aberto.`
+      );
+      await Promise.all([carregarHistorico(), carregarResumo()]);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao atualizar pagamento.");
+    } finally {
+      setMarcandoPago(false);
+    }
+  };
+
+  /** Paga o romaneio inteiro: todas as entradas daquele compra_id (não só o período filtrado). */
+  const pagarRomaneioInteiro = async (compraId: number) => {
+    const terceiroId =
+      historicoTerceiroId !== "all"
+        ? historicoTerceiroId
+        : historico.find((h) => h.compra_id === compraId)?.terceiro_id;
+    if (terceiroId == null || terceiroId === "") {
+      toast.error("Selecione o terceiro antes de pagar o romaneio inteiro.");
+      setConfirmarPagarRomaneioId(null);
+      return;
+    }
+    setMarcandoPago(true);
+    try {
+      const res = await api.marcarTerceirizacaoHistoricoPago({
+        compra_id: compraId,
+        terceiro_id: terceiroId,
+        pago: true,
+      });
+      toast.success(
+        res.afetados > 0
+          ? `Romaneio pago: ${res.afetados} entrada(s) marcada(s).`
+          : "Nada pendente nesse romaneio."
+      );
+      setConfirmarPagarRomaneioId(null);
+      await Promise.all([carregarHistorico(), carregarResumo(), carregarBoard(terceiros)]);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao pagar romaneio.");
+    } finally {
+      setMarcandoPago(false);
+    }
+  };
+
+  const abrirEditarHistorico = (h: HistoricoItem) => {
+    setEscolhendoHistOpen(false);
+    setEditHistLista([]);
+    setEditHistItem(h);
+    setEditHistQtd(String(h.quantidade));
+    setEditHistData(h.data_retorno?.slice(0, 10) || getTodayLocalISO());
+    setEditHistObs(h.observacao || "");
+    setEditHistOpen(true);
+  };
+
+  /** Abre correção do(s) retorno(s) de uma peça — inclusive as que já voltaram tudo. */
+  const abrirCorrigirRetornoPeca = async (p: PecaRomaneio) => {
+    if (p.quantidade_retornada <= 0) {
+      toast.error("Essa peça ainda não tem retorno para corrigir.");
+      return;
+    }
+    setCarregandoHistPeca(true);
+    try {
+      const data = await api.getTerceirizacaoHistorico({ peca_id: p.id, limit: 50, pago: "all" });
+      const itens = (data.itens || []) as HistoricoItem[];
+      if (itens.length === 0) {
+        toast.error("Não achei anotação de retorno desta peça. Use Retornos e a pagar.");
+        return;
+      }
+      if (itens.length === 1) {
+        abrirEditarHistorico(itens[0]);
+        return;
+      }
+      setEditHistLista(itens);
+      setEscolhendoHistOpen(true);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao buscar retornos da peça.");
+    } finally {
+      setCarregandoHistPeca(false);
+    }
+  };
+
+  const salvarEditarHistorico = async () => {
+    if (!editHistItem) return;
+    const q = parseQtdInput(editHistQtd);
+    if (q <= 0) {
+      toast.error("Informe uma quantidade maior que zero.");
+      return;
+    }
+    if (!editHistData) {
+      toast.error("Informe a data do retorno.");
+      return;
+    }
+    setEditHistSalvando(true);
+    try {
+      await api.updateTerceirizacaoHistorico(editHistItem.id, {
+        quantidade: q,
+        data_retorno: editHistData,
+        observacao: editHistObs.trim(),
+      });
+      toast.success("Retorno atualizado.");
+      setEditHistOpen(false);
+      setEditHistItem(null);
+      await Promise.all([carregarHistorico(), carregarResumo(), carregarBoard(terceiros)]);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao salvar alteração.");
+    } finally {
+      setEditHistSalvando(false);
+    }
+  };
+
+  const excluirHistorico = async () => {
+    if (!editHistItem) return;
+    setEditHistSalvando(true);
+    try {
+      await api.deleteTerceirizacaoHistorico(editHistItem.id);
+      toast.success("Anotação de retorno removida.");
+      setEditHistOpen(false);
+      setEditHistItem(null);
+      await Promise.all([carregarHistorico(), carregarResumo(), carregarBoard(terceiros)]);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao excluir.");
+    } finally {
+      setEditHistSalvando(false);
+    }
+  };
+
+  const aplicarSemanaAtual = () => {
+    const s = getSemanaAtualISO();
+    setPeriodoInicio(s.inicio);
+    setPeriodoFim(s.fim);
+  };
 
   const compraOptions = useMemo(
     () =>
@@ -343,380 +657,191 @@ export function Terceirizacao() {
     [compras]
   );
 
-  const romaneioFiltroOptions = useMemo(() => {
-    const map = new Map<string, { label: string; search: string }>();
-    for (const t of terceiros) {
-      const d = detalhes[t.id];
-      if (!d) continue;
-      const todos = [...(d.romaneios_abertos || []), ...(d.romaneios_concluidos || [])];
-      for (const r of todos) {
-        if (r.compra_id == null) continue;
-        const key = String(r.compra_id);
-        if (map.has(key)) continue;
-        const num = r.numero_venda_fornecedor?.trim() || String(r.compra_id);
-        map.set(key, {
-          label: `Nº ${num} · ${t.nome}${r.compra_id != null ? ` · compra #${r.compra_id}` : ""}`,
-          search: `${num} ${t.nome} ${r.compra_id} ${r.fornecedor_compra_nome || ""}`,
-        });
-      }
-    }
-    return [...map.entries()]
-      .map(([id, v]) => ({ id, label: v.label, searchText: v.search }))
-      .sort((a, b) => a.label.localeCompare(b.label, "pt-BR"));
-  }, [terceiros, detalhes]);
-
   const terceiroFiltroOptions = useMemo(
     () => [
-      { id: "all", label: "Todos os terceiros", searchText: "todos" },
-      ...terceiros.map((t) => ({ id: String(t.id), label: t.nome, searchText: t.nome })),
+      { id: "all", label: "Todos os terceiros" },
+      ...terceiros.map((t) => ({ id: String(t.id), label: t.nome })),
     ],
     [terceiros]
   );
 
-  const romaneioFiltroSelectOptions = useMemo(
-    () => [{ id: "all", label: "Todos os romaneios", searchText: "todos" }, ...romaneioFiltroOptions],
-    [romaneioFiltroOptions]
-  );
-
-  const colunas = useMemo(() => {
-    const compraFiltro =
-      filtroRomaneioKey && filtroRomaneioKey !== "all" ? Number(filtroRomaneioKey) : null;
-    const tidFiltro =
-      filtroTerceiroId && filtroTerceiroId !== "all" ? Number(filtroTerceiroId) : null;
-
-    return terceiros
-      .map((t) => {
-        const d = detalhes[t.id];
-        let abertos = d?.romaneios_abertos || [];
-        let concluidos = d?.romaneios_concluidos || [];
-        if (compraFiltro != null && Number.isFinite(compraFiltro)) {
-          abertos = abertos.filter((r) => r.compra_id === compraFiltro);
-          concluidos = concluidos.filter((r) => r.compra_id === compraFiltro);
-        }
-        const temAberto = abertos.length > 0;
-        const temAlgo = temAberto || concluidos.length > 0;
-        return { ...t, detalhe: d, abertos, concluidos, temAberto, temAlgo };
-      })
-      .filter((c) => {
-        if (tidFiltro != null && c.id !== tidFiltro) return false;
-        if (compraFiltro != null && Number.isFinite(compraFiltro)) {
-          return c.temAlgo;
-        }
-        if (mostrarConcluidos) return c.concluidos.length > 0 && !c.temAberto;
-        if (ocultarVazios && !c.temAlgo) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (a.temAberto !== b.temAberto) return a.temAberto ? -1 : 1;
-        return a.nome.localeCompare(b.nome, "pt-BR");
-      });
-  }, [terceiros, detalhes, ocultarVazios, mostrarConcluidos, filtroTerceiroId, filtroRomaneioKey]);
-
-  const pecasPendentes = useMemo(() => {
-    const out: PecaPendenteOpcao[] = [];
+  const romaneioFiltroOptions = useMemo(() => {
+    const map = new Map<string, string>();
     for (const t of terceiros) {
+      if (historicoTerceiroId !== "all" && String(t.id) !== historicoTerceiroId) continue;
       const d = detalhes[t.id];
-      if (!d) continue;
-      for (const r of d.romaneios_abertos || []) {
-        const num =
-          r.numero_venda_fornecedor?.trim() ||
-          (r.compra_id != null ? String(r.compra_id) : "—");
-        for (const p of r.pecas) {
-          if (p.quantidade_no_terceiro <= 0) continue;
-          out.push({
-            peca_id: p.id,
-            terceiro_id: t.id,
-            terceiro_nome: t.nome,
-            compra_id: r.compra_id,
-            romaneio_label: `Nº ${num}`,
-            produto_nome: p.produto_nome,
-            quantidade_no_terceiro: p.quantidade_no_terceiro,
-            valor_mao_obra: p.valor_mao_obra,
-          });
-        }
+      for (const r of [...(d?.romaneios_abertos || []), ...(d?.romaneios_concluidos || [])]) {
+        if (r.compra_id == null) continue;
+        map.set(String(r.compra_id), `${numeroRomaneio(r)} · compra #${r.compra_id}`);
       }
     }
-    return out;
-  }, [terceiros, detalhes]);
+    return [
+      { id: "all", label: "Todos os romaneios" },
+      ...[...map.entries()]
+        .map(([id, label]) => ({ id, label }))
+        .sort((a, b) => a.label.localeCompare(b.label, "pt-BR", { numeric: true })),
+    ];
+  }, [terceiros, detalhes, historicoTerceiroId]);
 
-  /** Relatório compacto: estoque atual em cada terceiro (por produto). */
-  const estoqueNosTerceiros = useMemo(() => {
-    const tidFiltro =
-      filtroTerceiroId && filtroTerceiroId !== "all" ? Number(filtroTerceiroId) : null;
-    const compraFiltro =
-      filtroRomaneioKey && filtroRomaneioKey !== "all" ? Number(filtroRomaneioKey) : null;
+  const labelRomaneioConfirmacao = useMemo(() => {
+    if (confirmarPagarRomaneioId == null) return "";
+    const h = historico.find((x) => x.compra_id === confirmarPagarRomaneioId);
+    if (h?.numero_venda_fornecedor) return `Nº ${h.numero_venda_fornecedor} (compra #${confirmarPagarRomaneioId})`;
+    const opt = romaneioFiltroOptions.find((o) => o.id === String(confirmarPagarRomaneioId));
+    return opt?.label || `compra #${confirmarPagarRomaneioId}`;
+  }, [confirmarPagarRomaneioId, historico, romaneioFiltroOptions]);
 
-    type ProdutoAgg = {
-      produto_id: number | null;
-      produto_nome: string;
-      quantidade: number;
-      romaneios: number;
-    };
-    type TerceiroAgg = {
-      terceiro_id: number;
-      terceiro_nome: string;
-      quantidade: number;
-      produtos: ProdutoAgg[];
-      romaneios_abertos: number;
-    };
+  const buscaNorm = normalizeSearchText(busca);
 
-    const rows: TerceiroAgg[] = [];
-    for (const t of terceiros) {
-      if (tidFiltro != null && t.id !== tidFiltro) continue;
-      const d = detalhes[t.id];
-      if (!d) continue;
-      let abertos = d.romaneios_abertos || [];
-      if (compraFiltro != null && Number.isFinite(compraFiltro)) {
-        abertos = abertos.filter((r) => r.compra_id === compraFiltro);
-      }
-      const byProd = new Map<string, ProdutoAgg>();
-      let total = 0;
-      for (const r of abertos) {
-        for (const p of r.pecas) {
-          if (p.quantidade_no_terceiro <= 0) continue;
-          total += p.quantidade_no_terceiro;
-          const key = `${p.produto_id ?? "x"}:${p.produto_nome}`;
-          const cur = byProd.get(key) || {
-            produto_id: p.produto_id ?? null,
-            produto_nome: p.produto_nome,
-            quantidade: 0,
-            romaneios: 0,
+  const lista = useMemo(
+    () =>
+      terceiros
+        .map((t) => {
+          const detalhe = detalhes[t.id];
+          const todosAbertos = detalhe?.romaneios_abertos || [];
+          const todosConcluidos = detalhe?.romaneios_concluidos || [];
+          const mostraTudo = !buscaNorm || normalizeSearchText(t.nome).includes(buscaNorm);
+          const filtrar = (rs: RomaneioGrupo[]) =>
+            mostraTudo ? rs : rs.filter((r) => romaneioCombinaBusca(r, buscaNorm));
+          const abertos = filtrar(todosAbertos);
+          const concluidos = filtrar(todosConcluidos);
+          return {
+            ...t,
+            detalhe,
+            abertos,
+            concluidos,
+            qtdAbertos: todosAbertos.length,
+            vazio: !!detalhe && todosAbertos.length + todosConcluidos.length === 0,
+            combina: mostraTudo || abertos.length + concluidos.length > 0,
           };
-          cur.quantidade += p.quantidade_no_terceiro;
-          cur.romaneios += 1;
-          byProd.set(key, cur);
-        }
-      }
-      if (total <= 0) continue;
-      rows.push({
-        terceiro_id: t.id,
-        terceiro_nome: t.nome,
-        quantidade: total,
-        romaneios_abertos: abertos.filter((r) => r.qtd_no_terceiro > 0).length,
-        produtos: [...byProd.values()].sort((a, b) => b.quantidade - a.quantidade),
-      });
-    }
-    rows.sort((a, b) => b.quantidade - a.quantidade);
-    const totalGeral = rows.reduce((s, r) => s + r.quantidade, 0);
-    return { rows, totalGeral };
-  }, [terceiros, detalhes, filtroTerceiroId, filtroRomaneioKey]);
-
-  const rapidoTerceiroOptions = useMemo(() => {
-    const ids = new Set(pecasPendentes.map((p) => p.terceiro_id));
-    return terceiros
-      .filter((t) => ids.has(t.id))
-      .map((t) => ({ id: String(t.id), label: t.nome, searchText: t.nome }));
-  }, [terceiros, pecasPendentes]);
-
-  const rapidoRomaneioOptions = useMemo(() => {
-    const tid = Number(rapidoTerceiroId);
-    const map = new Map<string, { label: string; search: string }>();
-    for (const p of pecasPendentes) {
-      if (p.terceiro_id !== tid) continue;
-      const key = `${p.terceiro_id}:${p.compra_id ?? "x"}`;
-      if (!map.has(key)) {
-        map.set(key, {
-          label: `${p.romaneio_label}${p.compra_id != null ? ` · compra #${p.compra_id}` : ""}`,
-          search: `${p.romaneio_label} ${p.compra_id ?? ""} ${p.terceiro_nome}`,
-        });
-      }
-    }
-    return [...map.entries()].map(([id, v]) => ({ id, label: v.label, searchText: v.search }));
-  }, [pecasPendentes, rapidoTerceiroId]);
-
-  const rapidoProdutoOptions = useMemo(() => {
-    const [tidStr, compraStr] = rapidoRomaneioKey.split(":");
-    const tid = Number(tidStr);
-    const compraId =
-      compraStr === "x" || compraStr == null || compraStr === "" ? null : Number(compraStr);
-    return pecasPendentes
-      .filter((p) => {
-        if (p.terceiro_id !== tid) return false;
-        if (compraId == null) return p.compra_id == null;
-        return p.compra_id === compraId;
-      })
-      .map((p) => ({
-        id: String(p.peca_id),
-        label: `${p.produto_nome} · falta ${formatQty(p.quantidade_no_terceiro)}`,
-        searchText: `${p.produto_nome} ${p.quantidade_no_terceiro}`,
-      }));
-  }, [pecasPendentes, rapidoRomaneioKey]);
-
-  const rapidoPecaSel = useMemo(
-    () => pecasPendentes.find((p) => String(p.peca_id) === rapidoPecaId) || null,
-    [pecasPendentes, rapidoPecaId]
+        })
+        .filter((t) => t.combina && !(ocultarVazios && t.vazio))
+        .sort((a, b) => {
+          if (a.qtdAbertos > 0 !== b.qtdAbertos > 0) return a.qtdAbertos > 0 ? -1 : 1;
+          return a.nome.localeCompare(b.nome, "pt-BR");
+        }),
+    [terceiros, detalhes, buscaNorm, ocultarVazios]
   );
 
-  const abrirRegistrarRapido = () => {
-    setRapidoTerceiroId("");
-    setRapidoRomaneioKey("");
-    setRapidoPecaId("");
-    setRapidoQtd("");
-    setRapidoData(getTodayLocalISO());
-    setRapidoObs("");
-    setRapidoOpen(true);
-  };
+  const sel = lista.find((t) => t.id === selecionadoId) ?? lista[0] ?? null;
+  const temTerceiroVazio = terceiros.some((t) => {
+    const d = detalhes[t.id];
+    return !!d && d.romaneios_abertos.length + d.romaneios_concluidos.length === 0;
+  });
+  const boardCompleto = terceiros.every((t) => detalhes[t.id]);
+  const totalFora = terceiros.reduce((s, t) => s + (detalhes[t.id]?.fechamento.qtd_pendente || 0), 0);
 
-  const carregarHistorico = useCallback(async () => {
-    setHistoricoLoading(true);
-    try {
-      const data = await api.getTerceirizacaoHistorico({
-        limit: 200,
-        data_inicio: periodoInicio || undefined,
-        data_fim: periodoFim || undefined,
-        terceiro_id: filtroTerceiroId !== "all" ? filtroTerceiroId : undefined,
-        compra_id: filtroRomaneioKey !== "all" ? filtroRomaneioKey : undefined,
-      });
-      setHistorico((data.itens || []) as HistoricoItem[]);
-      setHistoricoResumo(data.resumo as HistoricoResumo);
-    } catch {
-      toast.error("Erro ao carregar histórico.");
-      setHistorico([]);
-      setHistoricoResumo(null);
-    } finally {
-      setHistoricoLoading(false);
-    }
-  }, [periodoInicio, periodoFim, filtroTerceiroId, filtroRomaneioKey]);
+  const resumoSel = sel ? periodoResumo?.por_terceiro.find((t) => t.terceiro_id === sel.id) : undefined;
+  const aPagarSel = periodoResumo ? formatMoney(resumoSel?.valor_mao_obra_total || 0) : "—";
 
-  const buscarPeriodo = useCallback(async () => {
-    if (!periodoInicio || !periodoFim) {
-      toast.error("Informe a data inicial e a final.");
-      return;
-    }
-    if (periodoInicio > periodoFim) {
-      toast.error("A data inicial não pode ser maior que a final.");
-      return;
-    }
-    setPeriodoLoading(true);
-    try {
-      const data = await api.getTerceirizacaoHistorico({
-        limit: 500,
-        data_inicio: periodoInicio,
-        data_fim: periodoFim,
-        terceiro_id: filtroTerceiroId !== "all" ? filtroTerceiroId : undefined,
-        compra_id: filtroRomaneioKey !== "all" ? filtroRomaneioKey : undefined,
-      });
-      setPeriodoItens((data.itens || []) as HistoricoItem[]);
-      setPeriodoResumo(data.resumo as HistoricoResumo);
-      setPeriodoBuscado(true);
-    } catch {
-      toast.error("Erro ao buscar retornos do período.");
-      setPeriodoItens([]);
-      setPeriodoResumo(null);
-    } finally {
-      setPeriodoLoading(false);
-    }
-  }, [periodoInicio, periodoFim, filtroTerceiroId, filtroRomaneioKey]);
+  const selAbertos = sel?.detalhe?.romaneios_abertos;
 
-  const aplicarSemanaAtual = () => {
-    const s = getSemanaAtualISO();
-    setPeriodoInicio(s.inicio);
-    setPeriodoFim(s.fim);
-  };
-
-  useEffect(() => {
-    if (terceiros.length === 0 || periodoBuscado) return;
-    void buscarPeriodo();
-    // Resumo da semana atual na primeira abertura.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [terceiros.length]);
-
-  const abrirHistorico = async () => {
-    setHistoricoOpen(true);
-    await carregarHistorico();
-  };
-
-  const abrirAddRomaneioLivre = () => {
-    const tid =
-      filtroTerceiroId !== "all"
-        ? filtroTerceiroId
-        : terceiros[0]
-          ? String(terceiros[0].id)
-          : "";
-    setTerceiroId(tid);
-    setCompraId("");
-    setItens([]);
-    setCompraInfo(null);
-    setValorMoGeral("");
-    setObservacao("");
-    setDataEnvio(getTodayLocalISO());
-    setAddOpen(true);
-  };
-
-  const confirmarRapido = async () => {
-    if (!rapidoPecaSel) {
-      toast.error("Selecione o romaneio e o produto.");
-      return;
-    }
-    const q = parseInt(String(rapidoQtd).replace(/\D/g, ""), 10);
-    if (!Number.isFinite(q) || q <= 0) {
-      toast.error("Informe a quantidade retornada.");
-      return;
-    }
-    setRapidoSalvando(true);
-    try {
-      const res = await api.retornarTerceirizacao({
-        peca_id: rapidoPecaSel.peca_id,
-        quantidade: q,
-        data_retorno: rapidoData,
-        observacao: rapidoObs.trim(),
-      });
-      for (const a of res.avisos || []) toast.warning(a);
-      if (res.romaneios_concluidos?.length) {
-        toast.success(
-          `Registrado. Romaneio(s) concluído(s): ${res.romaneios_concluidos.map((id) => `#${id}`).join(", ")}`
-        );
-      } else {
-        toast.success(`Retorno registrado: ${formatQty(res.aplicado)} peça(s).`);
+  /** Saldo do terceiro selecionado somado por produto, agrupado por categoria. */
+  const estoquePorCategoria = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        nome: string;
+        categoriaId: number | null;
+        categoriaNome: string;
+        quantidade: number;
+        romaneios: number;
       }
-      setRapidoOpen(false);
-      await carregarBoard(terceiros);
-      if (historicoOpen) await carregarHistorico();
-      if (periodoBuscado) await buscarPeriodo();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Erro ao registrar.");
-    } finally {
-      setRapidoSalvando(false);
-    }
-  };
-
-  const detalheRetorno = retornoTerceiroId != null ? detalhes[retornoTerceiroId] : null;
-
-  const disponivelMesmoProdutoOutros = useMemo(() => {
-    if (!detalheRetorno || !retornoPeca) return 0;
-    const pid = retornoPeca.produto_id;
-    const nome = retornoPeca.produto_nome;
-    let total = 0;
-    for (const r of detalheRetorno.romaneios_abertos || []) {
+    >();
+    for (const r of selAbertos || []) {
       for (const p of r.pecas) {
-        if (p.id === retornoPeca.id) continue;
-        const same = pid != null ? p.produto_id === pid : p.produto_nome === nome;
-        if (same) total += p.quantidade_no_terceiro;
+        if (p.quantidade_no_terceiro <= 0) continue;
+        const catNome = (p.categoria_nome || "").trim() || "Sem categoria";
+        const key = `${p.categoria_id ?? "s"}:${p.produto_id ?? "x"}:${p.produto_nome}`;
+        const cur = map.get(key) || {
+          nome: p.produto_nome,
+          categoriaId: p.categoria_id ?? null,
+          categoriaNome: catNome,
+          quantidade: 0,
+          romaneios: 0,
+        };
+        cur.quantidade += p.quantidade_no_terceiro;
+        cur.romaneios += 1;
+        map.set(key, cur);
       }
     }
-    return total;
-  }, [detalheRetorno, retornoPeca]);
-
-  const avisoRetorno = useMemo(() => {
-    if (!retornoPeca) return null;
-    const q = parseInt(String(retornoQtd).replace(/\D/g, ""), 10);
-    if (!Number.isFinite(q) || q <= 0) return null;
-    const noRomaneio = retornoPeca.quantidade_no_terceiro;
-    const totalProd = noRomaneio + disponivelMesmoProdutoOutros;
-    if (q > noRomaneio && q <= totalProd) {
-      return {
-        tipo: "distribuir" as const,
-        texto: `Passa deste romaneio (${formatQty(noRomaneio)}). O excedente será aplicado em outro romaneio com o mesmo produto.`,
+    const grupos = new Map<
+      string,
+      {
+        categoriaId: number | null;
+        categoriaNome: string;
+        total: number;
+        itens: { key: string; nome: string; quantidade: number; romaneios: number }[];
+      }
+    >();
+    for (const [key, v] of map) {
+      const gk = v.categoriaId != null ? `c:${v.categoriaId}` : `n:${v.categoriaNome}`;
+      const g = grupos.get(gk) || {
+        categoriaId: v.categoriaId,
+        categoriaNome: v.categoriaNome,
+        total: 0,
+        itens: [],
       };
+      g.total += v.quantidade;
+      g.itens.push({ key, nome: v.nome, quantidade: v.quantidade, romaneios: v.romaneios });
+      grupos.set(gk, g);
     }
+    const out = [...grupos.values()];
+    for (const g of out) {
+      g.itens.sort(
+        (a, b) => b.quantidade - a.quantidade || a.nome.localeCompare(b.nome, "pt-BR")
+      );
+    }
+    out.sort((a, b) => {
+      if (a.categoriaNome === "Sem categoria" && b.categoriaNome !== "Sem categoria") return 1;
+      if (b.categoriaNome === "Sem categoria" && a.categoriaNome !== "Sem categoria") return -1;
+      return a.categoriaNome.localeCompare(b.categoriaNome, "pt-BR");
+    });
+    return out;
+  }, [selAbertos]);
+
+  const pecasAbertas = (selAbertos || []).flatMap((r) => r.pecas);
+  const retornoPeca = pecasAbertas.find((p) => p.id === retornoPecaId) || null;
+  const disponivelOutros = retornoPeca
+    ? pecasAbertas
+        .filter(
+          (p) =>
+            p.id !== retornoPeca.id &&
+            (retornoPeca.produto_id != null
+              ? p.produto_id === retornoPeca.produto_id
+              : p.produto_nome === retornoPeca.produto_nome)
+        )
+        .reduce((s, p) => s + p.quantidade_no_terceiro, 0)
+    : 0;
+
+  const avisoRetorno = (() => {
+    if (!retornoPeca) return null;
+    const q = parseQtdInput(retornoQtd);
+    const noRomaneio = retornoPeca.quantidade_no_terceiro;
+    const totalProd = noRomaneio + disponivelOutros;
     if (q > totalProd) {
       return {
-        tipo: "excede" as const,
-        texto: `Passa do disponível deste produto (${formatQty(totalProd)}). Só serão aplicadas ${formatQty(totalProd)}.`,
+        excede: true,
+        texto: `Passa do disponível deste produto. Só ${formatQty(totalProd)} serão registradas.`,
+      };
+    }
+    if (q > noRomaneio) {
+      return {
+        excede: false,
+        texto: `Este romaneio só tem ${formatQty(noRomaneio)}. As outras ${formatQty(q - noRomaneio)} serão descontadas de outro romaneio com o mesmo produto.`,
       };
     }
     return null;
-  }, [retornoPeca, retornoQtd, disponivelMesmoProdutoOutros]);
+  })();
+
+  const selecionarTerceiro = (id: number) => {
+    setSelecionadoId(id);
+    setRetornoPecaId(null);
+    // No celular o painel fica abaixo da lista.
+    if (window.matchMedia("(max-width: 1023px)").matches) {
+      requestAnimationFrame(() => painelRef.current?.scrollIntoView({ block: "start" }));
+    }
+  };
 
   const carregarCompra = useCallback(async (id: string) => {
     if (!id) {
@@ -808,28 +933,33 @@ export function Terceirizacao() {
         ...(valorMoGeral.trim() ? { valor_mao_obra: parseMoneyInput(valorMoGeral) } : {}),
         itens: payloadItens,
       });
-      toast.success("Romaneio adicionado ao terceiro.");
+      toast.success("Romaneio enviado ao terceiro.");
       setAddOpen(false);
+      setSelecionadoId(Number(terceiroId));
       await carregarBoard(terceiros);
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Erro ao adicionar romaneio.");
+      toast.error(e instanceof Error ? e.message : "Erro ao enviar romaneio.");
     } finally {
       setSalvando(false);
     }
   };
 
-  const abrirRetorno = (terceiroPk: number, p: PecaRomaneio, compraIdGrupo: number | null) => {
-    setRetornoTerceiroId(terceiroPk);
-    setRetornoPeca({ ...p, compra_id: compraIdGrupo });
+  const abrirRetorno = (p: PecaRomaneio) => {
+    if (retornoPecaId === p.id) {
+      setRetornoPecaId(null);
+      return;
+    }
+    setRetornoPecaId(p.id);
     setRetornoQtd(String(p.quantidade_no_terceiro || ""));
-    setRetornoOpen(true);
+    setRetornoData(getTodayLocalISO());
+    setRetornoObs("");
   };
 
   const confirmarRetorno = async () => {
-    if (!retornoPeca) return;
-    const q = parseInt(String(retornoQtd).replace(/\D/g, ""), 10);
-    if (!Number.isFinite(q) || q <= 0) {
-      toast.error("Informe a quantidade retornada.");
+    if (!retornoPeca || acaoId != null) return;
+    const q = parseQtdInput(retornoQtd);
+    if (q <= 0) {
+      toast.error("Informe a quantidade que voltou.");
       return;
     }
     setAcaoId(retornoPeca.id);
@@ -837,21 +967,19 @@ export function Terceirizacao() {
       const res = await api.retornarTerceirizacao({
         peca_id: retornoPeca.id,
         quantidade: q,
-        data_retorno: getTodayLocalISO(),
+        data_retorno: retornoData || getTodayLocalISO(),
+        observacao: retornoObs.trim(),
       });
       for (const a of res.avisos || []) toast.warning(a);
       if (res.romaneios_concluidos?.length) {
         toast.success(
-          `Retorno registrado. Romaneio(s) concluído(s): ${res.romaneios_concluidos.map((id) => `#${id}`).join(", ")}`
+          `Retorno registrado. Concluído: ${res.romaneios_concluidos.map((id) => `compra #${id}`).join(", ")}.`
         );
       } else {
-        toast.success(`Retorno registrado (${res.aplicado} peça(s)).`);
+        toast.success(`Retorno registrado: ${formatQty(res.aplicado)} peça(s).`);
       }
-      setRetornoOpen(false);
-      setRetornoPeca(null);
-      await carregarBoard(terceiros);
-      if (historicoOpen) await carregarHistorico();
-      if (periodoBuscado) await buscarPeriodo();
+      setRetornoPecaId(null);
+      await atualizarTudo();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Erro ao registrar retorno.");
     } finally {
@@ -865,6 +993,62 @@ export function Terceirizacao() {
     setEditMoOpen(true);
   };
 
+  const abrirTrocarProduto = (p: PecaRomaneio) => {
+    setEditProdPeca(p);
+    setEditProdId(p.produto_id != null ? String(p.produto_id) : "");
+    setEditProdOpen(true);
+  };
+
+  const aplicarPecaNoBoard = (atualizada: PecaRomaneio) => {
+    setDetalhes((prev) => {
+      const next: Record<number, DetalheTerceiro> = {};
+      for (const [tid, det] of Object.entries(prev)) {
+        const mapGrupo = (rs: RomaneioGrupo[]) =>
+          rs.map((r) => ({
+            ...r,
+            pecas: r.pecas.map((p) => (p.id === atualizada.id ? { ...p, ...atualizada } : p)),
+          }));
+        next[Number(tid)] = {
+          ...det,
+          romaneios_abertos: mapGrupo(det.romaneios_abertos || []),
+          romaneios_concluidos: mapGrupo(det.romaneios_concluidos || []),
+        };
+      }
+      return next;
+    });
+  };
+
+  const salvarTrocarProduto = async () => {
+    if (!editProdPeca) return;
+    if (!editProdId) {
+      toast.error("Selecione o produto.");
+      return;
+    }
+    setEditProdSalvando(true);
+    try {
+      const originalId = editProdPeca.produto_original_id ?? null;
+      const mesmoDaCompra = originalId != null && String(originalId) === editProdId;
+      const res = (await api.patchTerceirizacao(editProdPeca.id, {
+        produto_id: mesmoDaCompra ? null : Number(editProdId),
+      })) as PecaRomaneio;
+      aplicarPecaNoBoard(res);
+      const novoNome = res.produto_nome || produtosOpts.find((o) => o.id === editProdId)?.label || "produto";
+      toast.success(
+        mesmoDaCompra
+          ? `Romaneio restaurado: volta a aparecer ${novoNome}.`
+          : `Romaneio atualizado: agora aparece ${novoNome}.`
+      );
+      setEditProdOpen(false);
+      setEditProdPeca(null);
+      setRetornoPecaId(null);
+      await atualizarTudo();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao trocar produto.");
+    } finally {
+      setEditProdSalvando(false);
+    }
+  };
+
   const salvarMo = async () => {
     if (!editMoPeca) return;
     setAcaoId(editMoPeca.id);
@@ -873,7 +1057,7 @@ export function Terceirizacao() {
       toast.success("Mão de obra atualizada.");
       setEditMoOpen(false);
       setEditMoPeca(null);
-      await carregarBoard(terceiros);
+      await atualizarTudo();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Erro ao salvar mão de obra.");
     } finally {
@@ -886,7 +1070,8 @@ export function Terceirizacao() {
     try {
       await api.deleteTerceirizacao(id);
       toast.success("Registro removido.");
-      await carregarBoard(terceiros);
+      setRetornoPecaId(null);
+      await atualizarTudo();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Erro ao remover.");
     } finally {
@@ -894,670 +1079,484 @@ export function Terceirizacao() {
     }
   };
 
-  const renderRomaneioCompacto = (terceiroPk: number, r: RomaneioGrupo, concluido: boolean) => {
-    const numLabel = r.numero_venda_fornecedor?.trim()
-      ? `Nº ${r.numero_venda_fornecedor}`
-      : r.compra_id != null
-        ? `Nº ${r.compra_id}`
-        : "Romaneio";
-    const pecasVisiveis = concluido
-      ? r.pecas
-      : r.pecas.filter((p) => p.quantidade_no_terceiro > 0 || p.quantidade_retornada > 0);
-    const pendentes = pecasVisiveis.filter((p) => p.quantidade_no_terceiro > 0);
-    const jaOk = pecasVisiveis.filter((p) => p.quantidade_no_terceiro <= 0 && p.quantidade_retornada > 0);
-    const pct =
-      r.qtd_enviada > 0 ? Math.min(100, Math.round((r.qtd_retornada / r.qtd_enviada) * 100)) : 0;
-
-    return (
-      <article
-        key={`${terceiroPk}-${r.compra_id ?? "x"}-${concluido ? "c" : "a"}`}
-        className={cn(
-          "rounded-xl border overflow-hidden",
-          concluido
-            ? "border-dashed border-emerald-500/30 bg-emerald-500/[0.03]"
-            : "border-border bg-card shadow-sm"
-        )}
-      >
-        <div
-          className={cn(
-            "px-3 py-2.5 border-b",
-            concluido ? "bg-emerald-500/[0.06]" : "bg-muted/30"
-          )}
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="font-semibold text-sm tracking-tight flex flex-wrap items-center gap-1.5">
-                <ClipboardList className={cn("h-3.5 w-3.5 shrink-0", concluido ? "text-emerald-600" : "text-primary")} />
-                <span>{numLabel}</span>
-                {concluido && (
-                  <span className="inline-flex items-center gap-0.5 text-[10px] font-medium rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300 px-1.5 py-0.5">
-                    <CheckCircle2 className="h-3 w-3" />
-                    Concluído
-                  </span>
-                )}
-              </div>
-              <div className="text-[11px] text-muted-foreground mt-0.5 truncate">
-                {dataDestaqueRomaneio(r)}
-                {r.compra_id != null ? ` · compra #${r.compra_id}` : ""}
-              </div>
-            </div>
-            {!concluido && (
-              <div className="text-right shrink-0 leading-tight">
-                <div className="text-[10px] text-muted-foreground">Enviado</div>
-                <div className="text-sm font-semibold tabular-nums">{formatQty(r.qtd_enviada)}</div>
-              </div>
-            )}
-          </div>
-
-          {!concluido && (
-            <div className="mt-2.5 space-y-1.5">
-              <div className="flex items-end justify-between gap-2 text-xs">
-                <div>
-                  <div className="text-[10px] text-amber-800/90 dark:text-amber-300/90">Estocado terceiro</div>
-                  <div className="text-lg font-bold tabular-nums text-amber-700 dark:text-amber-400 leading-none">
-                    {formatQty(r.qtd_no_terceiro)}
-                  </div>
-                </div>
-                <div className="text-right">
-                  <div className="text-[10px] text-emerald-800/90 dark:text-emerald-300/90">Retornou</div>
-                  <div className="text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-400 leading-none">
-                    {formatQty(r.qtd_retornada)}
-                  </div>
-                </div>
-              </div>
-              <Progress value={pct} className="h-2" />
-              <div className="flex justify-between text-[10px] text-muted-foreground">
-                <span>{pct}% do romaneio retornou</span>
-                <span>MO pend. {formatMoney(r.total_mao_obra_pendente ?? 0)}</span>
-              </div>
-            </div>
-          )}
+  const renderFormRetorno = (p: PecaRomaneio, r: RomaneioGrupo) => (
+    <form
+      className="flex flex-col gap-3 rounded-lg bg-accent p-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void confirmarRetorno();
+      }}
+    >
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="w-full space-y-1 sm:w-40">
+          <Label htmlFor="retorno-qtd" className="text-[13px] font-normal">
+            Quantidade que voltou
+          </Label>
+          <Input
+            id="retorno-qtd"
+            value={retornoQtd}
+            onChange={(e) => setRetornoQtd(e.target.value)}
+            onFocus={(e) => e.target.select()}
+            inputMode="numeric"
+            autoComplete="off"
+            autoFocus
+            className="h-11 border-primary/40 bg-background text-lg font-semibold tabular-nums md:text-lg"
+          />
         </div>
-
-        <div className="p-2 space-y-2">
-          {!concluido && pendentes.length > 0 && (
-            <div className="space-y-2">
-              {pendentes.map((p) => {
-                const pctPeca =
-                  p.quantidade > 0 ? Math.min(100, Math.round((p.quantidade_retornada / p.quantidade) * 100)) : 0;
-                return (
-                  <div
-                    key={p.id}
-                    className="rounded-xl border border-border/80 bg-background p-3 space-y-2.5 shadow-sm"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold leading-snug">{p.produto_nome}</div>
-                        <div className="text-[11px] text-muted-foreground mt-0.5 tabular-nums">
-                          Enviado {formatQty(p.quantidade)} · MO {formatMoney(p.valor_mao_obra)}/un
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/20 px-2.5 py-2">
-                        <div className="text-[10px] font-medium text-amber-900/80 dark:text-amber-200/90">
-                          Estocado terceiro
-                        </div>
-                        <div className="text-xl font-bold tabular-nums text-amber-800 dark:text-amber-300 leading-tight">
-                          {formatQty(p.quantidade_no_terceiro)}
-                        </div>
-                      </div>
-                      <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-2">
-                        <div className="text-[10px] font-medium text-emerald-900/80 dark:text-emerald-200/90">
-                          Retornou
-                        </div>
-                        <div className="text-xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400 leading-tight">
-                          {formatQty(p.quantidade_retornada)}
-                        </div>
-                      </div>
-                    </div>
-
-                    <Progress value={pctPeca} className="h-1.5" />
-
-                    <div className="flex items-center gap-1.5 pt-0.5">
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="h-9 flex-1 gap-1.5 font-medium"
-                        disabled={acaoId === p.id}
-                        onClick={() => abrirRetorno(terceiroPk, p, r.compra_id)}
-                      >
-                        <Undo2 className="h-4 w-4" />
-                        Registrar retorno
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-9 w-9 p-0 shrink-0"
-                        disabled={acaoId === p.id}
-                        onClick={() => abrirEditMo(p)}
-                        title="Editar mão de obra"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </Button>
-                      <AlertDialog>
-                        <AlertDialogTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-9 w-9 p-0 shrink-0 text-destructive hover:text-destructive"
-                            disabled={acaoId === p.id}
-                            title="Remover"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </AlertDialogTrigger>
-                        <AlertDialogContent>
-                          <AlertDialogHeader>
-                            <AlertDialogTitle>Remover registro?</AlertDialogTitle>
-                            <AlertDialogDescription>
-                              Remove o vínculo de <strong>{p.produto_nome}</strong>
-                              {r.compra_id != null ? ` (romaneio #${r.compra_id})` : ""}.
-                            </AlertDialogDescription>
-                          </AlertDialogHeader>
-                          <AlertDialogFooter>
-                            <AlertDialogCancel>Cancelar</AlertDialogCancel>
-                            <AlertDialogAction onClick={() => removerRegistro(p.id)}>Remover</AlertDialogAction>
-                          </AlertDialogFooter>
-                        </AlertDialogContent>
-                      </AlertDialog>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {!concluido && jaOk.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="px-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-700/80 dark:text-emerald-400/90">
-                Já retornou tudo
-              </div>
-              {jaOk.map((p) => (
-                <div
-                  key={p.id}
-                  className="flex items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.05] px-3 py-2 text-sm"
-                >
-                  <PackageCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span className="truncate flex-1 font-medium">{p.produto_nome}</span>
-                  <span className="tabular-nums text-xs text-emerald-700 dark:text-emerald-400 font-semibold">
-                    {formatQty(p.quantidade_retornada)} / {formatQty(p.quantidade)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {concluido &&
-            pecasVisiveis.map((p) => (
-              <div
-                key={p.id}
-                className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-muted-foreground"
-              >
-                <PackageCheck className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-                <span className="truncate flex-1">{p.produto_nome}</span>
-                <span className="tabular-nums font-medium text-foreground">{formatQty(p.quantidade)}</span>
-              </div>
-            ))}
+        <div className="w-full space-y-1 sm:w-44">
+          <Label htmlFor="retorno-data" className="text-[13px] font-normal">
+            Data
+          </Label>
+          <Input
+            id="retorno-data"
+            type="date"
+            value={retornoData}
+            onChange={(e) => setRetornoData(e.target.value || getTodayLocalISO())}
+            className="h-11 border-primary/40 bg-background"
+          />
         </div>
-      </article>
-    );
-  };
-
-  return (
-    <div className="space-y-5">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="flex items-start gap-3">
-          <div className="rounded-lg bg-primary/10 p-2.5 text-primary">
-            <Factory className="h-6 w-6" />
-          </div>
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight">Terceirização</h1>
-            <p className="text-sm text-muted-foreground">
-              Estocado no terceiro, retornos do período e quanto pagar de mão de obra.
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => carregarBoard(terceiros)} disabled={loadingBoard}>
-            Atualizar
-          </Button>
-          <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={abrirHistorico}>
-            <History className="h-4 w-4" />
-            Histórico
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            className="gap-1.5 h-9"
-            onClick={abrirAddRomaneioLivre}
-            disabled={terceiros.length === 0}
-          >
-            <Plus className="h-4 w-4" />
-            Adicionar romaneio
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            className="gap-1.5 h-9"
-            onClick={abrirRegistrarRapido}
-            disabled={pecasPendentes.length === 0}
-          >
-            <PackagePlus className="h-4 w-4" />
-            Registrar retorno
-          </Button>
+        <div className="min-w-0 flex-[1_1_200px] space-y-1">
+          <Label htmlFor="retorno-obs" className="text-[13px] font-normal">
+            Observação (opcional)
+          </Label>
+          <Input
+            id="retorno-obs"
+            value={retornoObs}
+            onChange={(e) => setRetornoObs(e.target.value)}
+            maxLength={255}
+            className="h-11 border-primary/40 bg-background"
+          />
         </div>
       </div>
 
-      {terceiros.length > 0 && (
-        <Card className="border-amber-500/25 bg-amber-500/[0.04]">
-          <CardContent className="pt-4 space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="flex items-start gap-2 min-w-0">
-                <div className="rounded-lg bg-amber-500/15 text-amber-800 dark:text-amber-300 p-2 shrink-0">
-                  <Boxes className="h-4 w-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold">Estoque nos terceiros</div>
-                  <p className="text-xs text-muted-foreground">
-                    Peças ainda estocadas com cada terceiro.
-                  </p>
-                </div>
-              </div>
-              <div className="text-right shrink-0">
-                <div className="text-[10px] uppercase tracking-wide text-muted-foreground">Total estocado</div>
-                <div className="text-xl font-bold tabular-nums text-amber-800 dark:text-amber-300 leading-none">
-                  {formatQty(estoqueNosTerceiros.totalGeral)}
-                </div>
-              </div>
+      {avisoRetorno ? (
+        <p
+          role="status"
+          className={cn(
+            "flex gap-2 text-sm",
+            avisoRetorno.excede ? "text-destructive" : "text-amber-800 dark:text-amber-300"
+          )}
+        >
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
+          {avisoRetorno.texto}
+        </p>
+      ) : disponivelOutros > 0 ? (
+        <p className="text-sm text-muted-foreground">
+          Há mais {formatQty(disponivelOutros)} deste produto em outros romaneios deste terceiro.
+        </p>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="submit" className="h-11 px-5" disabled={acaoId != null}>
+          {acaoId === p.id ? "Salvando…" : "Confirmar"}
+        </Button>
+        <Button type="button" variant="ghost" className="h-11" onClick={() => setRetornoPecaId(null)}>
+          Cancelar
+        </Button>
+        <div className="flex flex-wrap gap-1 sm:ml-auto">
+          <Button
+            type="button"
+            variant="link"
+            className="h-11 px-2 text-foreground underline"
+            disabled={acaoId != null}
+            onClick={() => abrirEditMo(p)}
+          >
+            Editar mão de obra
+          </Button>
+          <Button
+            type="button"
+            variant="link"
+            className="h-11 px-2 text-destructive underline"
+            disabled={acaoId != null}
+            onClick={() => setRemoverAlvo({ peca: p, romaneio: numeroRomaneio(r) })}
+          >
+            Remover
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+
+  const renderPeca = (p: PecaRomaneio, r: RomaneioGrupo) => {
+    const pendente = p.quantidade_no_terceiro > 0;
+    const aberta = pendente && retornoPecaId === p.id;
+    const pct = p.quantidade > 0 ? Math.min(100, (p.quantidade_retornada / p.quantidade) * 100) : 0;
+    return (
+      <li key={p.id} className="flex flex-col gap-3.5 border-b py-3.5">
+        <div className="grid grid-cols-1 items-center gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(10rem,14rem)_5.5rem_10.5rem]">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="font-medium break-words">{p.produto_nome}</span>
+              {p.produto_alterado ? (
+                <span className="rounded-full bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-900 dark:bg-sky-900/40 dark:text-sky-200">
+                  Trocado
+                </span>
+              ) : null}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-7 shrink-0 text-muted-foreground/70 hover:text-foreground"
+                    disabled={acaoId != null}
+                    aria-label="Mais opções da peça"
+                  >
+                    <MoreHorizontal className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="w-56">
+                  <DropdownMenuItem
+                    disabled={acaoId != null}
+                    onClick={() => abrirTrocarProduto(p)}
+                  >
+                    Trocar produto neste romaneio
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
-
-            {estoqueNosTerceiros.rows.length === 0 ? (
-              <p className="text-sm text-muted-foreground rounded-lg border border-dashed bg-background/60 px-3 py-4 text-center">
-                Nenhum estoque pendente nos terceiros
-                {filtroTerceiroId !== "all" || filtroRomaneioKey !== "all" ? " com os filtros atuais" : ""}.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {estoqueNosTerceiros.rows.map((row) => {
-                  const aberto = !!estoqueExpandido[row.terceiro_id];
-                  return (
-                    <div key={row.terceiro_id} className="rounded-xl border bg-background overflow-hidden">
-                      <div className="flex items-center gap-2 px-3 py-2.5">
-                        <button
-                          type="button"
-                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                          onClick={() =>
-                            setEstoqueExpandido((prev) => ({
-                              ...prev,
-                              [row.terceiro_id]: !prev[row.terceiro_id],
-                            }))
-                          }
-                        >
-                          {aberto ? (
-                            <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" />
-                          ) : (
-                            <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
-                          )}
-                          <Package className="h-4 w-4 text-amber-700 dark:text-amber-400 shrink-0" />
-                          <div className="min-w-0 flex-1">
-                            <div className="font-semibold text-sm uppercase truncate">{row.terceiro_nome}</div>
-                            <div className="text-[11px] text-muted-foreground">
-                              {row.produtos.length} produto(s) · {row.romaneios_abertos} romaneio(s)
-                            </div>
-                          </div>
-                          <div className="text-right shrink-0 pr-1">
-                            <div className="text-lg font-bold tabular-nums text-amber-800 dark:text-amber-300 leading-none">
-                              {formatQty(row.quantidade)}
-                            </div>
-                            <div className="text-[10px] text-muted-foreground">peças</div>
-                          </div>
-                        </button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="secondary"
-                          className="h-8 shrink-0 gap-1"
-                          onClick={() => abrirAddRomaneio(row.terceiro_id)}
-                          title="Enviar mais peças para este terceiro"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          Enviar
-                        </Button>
-                      </div>
-                      {aberto && (
-                        <div className="border-t bg-muted/20">
-                          <Table>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead>Produto</TableHead>
-                                <TableHead className="text-center w-24">Romaneios</TableHead>
-                                <TableHead className="text-right w-28">Estocado</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {row.produtos.map((p) => (
-                                <TableRow key={`${row.terceiro_id}-${p.produto_id ?? p.produto_nome}`}>
-                                  <TableCell className="font-medium">{p.produto_nome}</TableCell>
-                                  <TableCell className="text-center tabular-nums text-muted-foreground">
-                                    {p.romaneios}
-                                  </TableCell>
-                                  <TableCell className="text-right tabular-nums font-semibold text-amber-800 dark:text-amber-300">
-                                    {formatQty(p.quantidade)}
-                                  </TableCell>
-                                </TableRow>
-                              ))}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
-      {terceiros.length > 0 && (
-        <Card>
-          <CardContent className="pt-4 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-medium">
-              <Filter className="h-4 w-4 text-muted-foreground" />
-              Filtros
+            <div className="text-[13px] text-muted-foreground">
+              {p.produto_alterado && p.produto_original_nome
+                ? `Na compra era ${p.produto_original_nome} · `
+                : ""}
+              {p.valor_mao_obra > 0
+                ? `${formatMoney(p.valor_mao_obra)} por peça`
+                : "Mão de obra não definida"}
             </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="space-y-1.5">
-                <Label className="text-xs">Terceiro</Label>
-                <SearchableSelect
-                  value={filtroTerceiroId}
-                  onValueChange={(v) => {
-                    setFiltroTerceiroId(v || "all");
-                    setFiltroRomaneioKey("all");
-                  }}
-                  options={terceiroFiltroOptions}
-                  placeholder="Todos os terceiros"
-                  searchPlaceholder="Buscar terceiro…"
-                  emptyHint="Nenhum terceiro"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">Romaneio</Label>
-                <SearchableSelect
-                  value={filtroRomaneioKey}
-                  onValueChange={(v) => setFiltroRomaneioKey(v || "all")}
-                  options={romaneioFiltroSelectOptions}
-                  placeholder="Todos os romaneios"
-                  searchPlaceholder="Nº do romaneio…"
-                  emptyHint="Nenhum romaneio"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">Retornos de</Label>
-                <Input type="date" value={periodoInicio} onChange={(e) => setPeriodoInicio(e.target.value)} />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs">Até</Label>
-                <Input type="date" value={periodoFim} onChange={(e) => setPeriodoFim(e.target.value)} />
-              </div>
+          </div>
+          <div className="min-w-0 space-y-1.5">
+            <Progress value={pct} className="h-1.5" aria-label={`Quanto voltou de ${p.produto_nome}`} />
+            <div className="text-[13px] tabular-nums text-muted-foreground">
+              {formatQty(p.quantidade_retornada)} de {formatQty(p.quantidade)} voltaram
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={aplicarSemanaAtual}>
-                <CalendarRange className="h-3.5 w-3.5" />
-                Esta semana
-              </Button>
-              <Button type="button" size="sm" className="gap-1.5" onClick={buscarPeriodo} disabled={periodoLoading}>
-                {periodoLoading ? "Buscando…" : "Buscar retornos do período"}
-              </Button>
-              <label className="inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none ml-auto">
-                <Checkbox checked={ocultarVazios} onCheckedChange={(c) => setOcultarVazios(c === true)} />
-                Ocultar sem romaneio
-              </label>
-              <label className="inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
-                <Checkbox checked={mostrarConcluidos} onCheckedChange={(c) => setMostrarConcluidos(c === true)} />
-                Só concluídos
-              </label>
+          </div>
+          <div className="text-left sm:text-right">
+            <div className="text-xs text-muted-foreground">Falta</div>
+            <div className="text-lg font-semibold leading-tight tabular-nums">
+              {formatQty(p.quantidade_no_terceiro)}
             </div>
-
-            {periodoBuscado && (
-              <div className="rounded-xl border bg-muted/20 p-3 space-y-3">
-                <div className="flex flex-wrap items-end justify-between gap-3">
-                  <div>
-                    <div className="text-xs text-muted-foreground">
-                      Retornos de {formatDateBr(periodoInicio)} a {formatDateBr(periodoFim)}
-                    </div>
-                    <div className="mt-1 flex flex-wrap gap-4">
-                      <div>
-                        <div className="text-[10px] uppercase tracking-wide text-muted-foreground">Peças retornadas</div>
-                        <div className="text-xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                          {formatQty(periodoResumo?.quantidade || 0)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] uppercase tracking-wide text-muted-foreground">A pagar (MO)</div>
-                        <div className="text-xl font-bold tabular-nums">
-                          {formatMoney(periodoResumo?.valor_mao_obra_total || 0)}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {(periodoResumo?.por_terceiro || []).length > 0 ? (
-                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                    {(periodoResumo?.por_terceiro || []).map((t) => (
-                      <div
-                        key={`${t.terceiro_id ?? t.terceiro_nome}`}
-                        className="rounded-lg border bg-background px-3 py-2.5 space-y-1"
-                      >
-                        <div className="font-medium text-sm truncate uppercase">{t.terceiro_nome}</div>
-                        <div className="flex justify-between text-xs text-muted-foreground">
-                          <span>Retornou {formatQty(t.quantidade)}</span>
-                          <span className="font-semibold text-foreground tabular-nums">
-                            {formatMoney(t.valor_mao_obra_total)}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted-foreground">Nenhum retorno neste período com os filtros atuais.</p>
-                )}
-
-                {periodoItens.length > 0 && (
-                  <div className="rounded-lg border overflow-x-auto">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>Data</TableHead>
-                          <TableHead>Terceiro</TableHead>
-                          <TableHead>Romaneio</TableHead>
-                          <TableHead>Produto</TableHead>
-                          <TableHead className="text-right">Qtd</TableHead>
-                          <TableHead className="text-right">A pagar</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {periodoItens.slice(0, 40).map((h) => (
-                          <TableRow key={h.id}>
-                            <TableCell className="whitespace-nowrap">{formatDateBr(h.data_retorno)}</TableCell>
-                            <TableCell className="max-w-[120px] truncate">{h.terceiro_nome}</TableCell>
-                            <TableCell className="whitespace-nowrap">
-                              {h.numero_venda_fornecedor
-                                ? `Nº ${h.numero_venda_fornecedor}`
-                                : h.compra_id != null
-                                  ? `#${h.compra_id}`
-                                  : "—"}
-                            </TableCell>
-                            <TableCell className="max-w-[180px] truncate">{h.produto_nome}</TableCell>
-                            <TableCell className="text-right tabular-nums">{formatQty(h.quantidade)}</TableCell>
-                            <TableCell className="text-right tabular-nums font-medium">
-                              {formatMoney(h.valor_mao_obra_total ?? (h.valor_mao_obra || 0) * h.quantidade)}
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                    {periodoItens.length > 40 && (
-                      <p className="text-[11px] text-muted-foreground px-3 py-2">
-                        Mostrando 40 de {periodoItens.length}. Abra o Histórico para ver tudo.
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
-      {terceiros.length === 0 ? (
-        <Card>
-          <CardContent className="py-10 text-center text-sm text-muted-foreground">
-            Cadastre em{" "}
-            <Link to="/cadastro" className="underline underline-offset-2 text-foreground">
-              Cadastro → Fornecedores
-            </Link>{" "}
-            e marque <strong>É terceiro</strong>.
-          </CardContent>
-        </Card>
-      ) : loadingBoard && Object.keys(detalhes).length === 0 ? (
-        <p className="text-sm text-muted-foreground text-center py-12">Carregando…</p>
-      ) : colunas.length === 0 ? (
-        <Card>
-          <CardContent className="py-10 text-center text-sm text-muted-foreground space-y-3">
-            <p>Nenhum terceiro encontrado com esses filtros.</p>
-            <div className="flex flex-wrap justify-center gap-2">
+          </div>
+          <div className="flex w-full flex-col gap-1.5 justify-self-stretch sm:justify-self-end">
+            {pendente ? (
               <Button
                 type="button"
-                onClick={() => {
-                  setFiltroTerceiroId("all");
-                  setFiltroRomaneioKey("all");
-                  setOcultarVazios(false);
-                  setMostrarConcluidos(false);
-                }}
                 variant="outline"
-                size="sm"
+                className="h-10 w-full border-primary"
+                aria-expanded={aberta}
+                disabled={acaoId != null}
+                onClick={() => abrirRetorno(p)}
               >
-                Limpar filtros
+                Registrar retorno
               </Button>
-              <Button type="button" onClick={abrirAddRomaneioLivre} size="sm" className="gap-1">
-                <Plus className="h-3.5 w-3.5" />
-                Adicionar romaneio
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      ) : (
-        <div className="w-full">
-          <div
-            className={cn(
-              "grid gap-4 min-h-[420px] w-full",
-              colunas.length <= 1 && "grid-cols-1",
-              colunas.length === 2 && "grid-cols-1 sm:grid-cols-2",
-              colunas.length === 3 && "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3",
-              colunas.length >= 4 && "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+            ) : (
+              <div className="flex h-10 w-full items-center justify-center rounded-md border border-emerald-500/30 bg-emerald-500/10 text-sm font-medium text-emerald-700 dark:text-emerald-400">
+                Voltou tudo
+              </div>
             )}
-          >
-            {colunas.map((col) => {
-              const f = col.detalhe?.fechamento;
-              return (
-                <section
-                  key={col.id}
-                  className="min-w-0 w-full flex flex-col rounded-xl border bg-card shadow-sm"
-                >
-                  <header className="sticky top-0 z-[1] rounded-t-xl border-b bg-gradient-to-b from-muted/70 to-muted/40 px-3 py-3 space-y-2 backdrop-blur-sm">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex items-center gap-2">
-                        <div className="rounded-lg bg-background border p-1.5 text-primary shrink-0">
-                          <Factory className="h-4 w-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <h2 className="font-semibold tracking-tight truncate text-base uppercase">
-                            {col.nome}
-                          </h2>
-                          <p className="text-[11px] text-muted-foreground">
-                            {col.temAberto
-                              ? `${col.abertos.length} romaneio(s) em aberto`
-                              : col.temAlgo
-                                ? "Tudo concluído"
-                                : "Sem romaneios"}
-                          </p>
-                        </div>
-                      </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="secondary"
-                        className="h-8 shrink-0 gap-1"
-                        onClick={() => abrirAddRomaneio(col.id)}
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        Romaneio
-                      </Button>
-                    </div>
-                    {f && (f.qtd_enviada > 0 || f.qtd_pendente > 0) && (
-                      <div className="space-y-1.5">
-                        <div className="grid grid-cols-2 gap-2">
-                          <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.09] px-3 py-2.5">
-                            <div className="text-[11px] font-medium text-amber-900/85 dark:text-amber-200/90">
-                              Estocado terceiro
-                            </div>
-                            <div className="text-2xl font-bold tabular-nums text-amber-800 dark:text-amber-300 leading-none mt-1">
-                              {formatQty(f.qtd_pendente)}
-                            </div>
-                          </div>
-                          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.09] px-3 py-2.5">
-                            <div className="text-[11px] font-medium text-emerald-900/85 dark:text-emerald-200/90">
-                              Retornou
-                            </div>
-                            <div className="text-2xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400 leading-none mt-1">
-                              {formatQty(f.qtd_retornada)}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex justify-between text-[10px] text-muted-foreground px-0.5">
-                          <span>Enviado {formatQty(f.qtd_enviada)}</span>
-                          <span>MO pend. {formatMoney(f.total_mao_obra_pendente ?? 0)}</span>
-                        </div>
-                      </div>
-                    )}
-                  </header>
+            {p.quantidade_retornada > 0 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                className="h-8 w-full px-2 text-xs text-muted-foreground"
+                disabled={acaoId != null || carregandoHistPeca}
+                onClick={() => void abrirCorrigirRetornoPeca(p)}
+              >
+                {carregandoHistPeca ? "Carregando…" : "Corrigir retorno"}
+              </Button>
+            ) : (
+              <div className="h-8" aria-hidden />
+            )}
+          </div>
+        </div>
+        {aberta && renderFormRetorno(p, r)}
+      </li>
+    );
+  };
 
-                  <div className="flex-1 overflow-y-auto p-3 space-y-3 bg-muted/10">
-                    {col.abertos.length === 0 && col.concluidos.length === 0 && (
-                      <p className="text-xs text-muted-foreground text-center py-8">
-                        Sem peças. Adicione um romaneio.
-                      </p>
-                    )}
-                    {col.abertos.map((r) => renderRomaneioCompacto(col.id, r, false))}
-                    {col.concluidos.length > 0 && (
-                      <div className="space-y-2 pt-1">
-                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 uppercase tracking-wide">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Concluídos
-                        </div>
-                        {col.concluidos.map((r) => renderRomaneioCompacto(col.id, r, true))}
+  const renderRomaneio = (r: RomaneioGrupo) => (
+    <section key={r.compra_id ?? "sem-compra"}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-b border-foreground pb-2.5">
+        <h3 className="text-base font-semibold">Romaneio {numeroRomaneio(r)}</h3>
+        <span className="text-sm text-muted-foreground">
+          {r.compra_id != null ? `Compra #${r.compra_id}, enviado em ` : "Enviado em "}
+          {dataDestaqueRomaneio(r)}
+        </span>
+      </div>
+      <ul>{r.pecas.map((p) => renderPeca(p, r))}</ul>
+    </section>
+  );
+
+  if (carregandoInicio) {
+    return <p className="py-16 text-center text-sm text-muted-foreground">Carregando…</p>;
+  }
+
+  if (terceiros.length === 0) {
+    return (
+      <div className="mx-auto max-w-lg space-y-2 px-4 py-16 text-center">
+        <h1 className="text-2xl font-semibold tracking-tight">Terceirização</h1>
+        <p className="text-muted-foreground">
+          Nenhum terceiro cadastrado. Vá em{" "}
+          <Link to="/cadastro" className="text-foreground underline underline-offset-2">
+            Cadastro → Fornecedores
+          </Link>{" "}
+          e marque <strong>É terceiro</strong>.
+        </p>
+      </div>
+    );
+  }
+
+  const concluidosVisiveis = mostrarConcluidos || !!buscaNorm;
+  const fechamento = sel?.detalhe?.fechamento;
+
+  return (
+    <div className="flex flex-col lg:min-h-[calc(100dvh-65px)] lg:flex-row">
+      <aside className="flex shrink-0 flex-col gap-5 border-b bg-muted px-4 py-6 lg:sticky lg:top-[65px] lg:h-[calc(100dvh-65px)] lg:w-80 lg:overflow-y-auto lg:border-b-0 xl:w-[21rem]">
+        <div className="flex items-start justify-between gap-2 pl-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Terceirização</h1>
+            <p className="text-muted-foreground">
+              <strong className="font-semibold tabular-nums text-foreground">
+                {boardCompleto ? formatQty(totalFora) : "—"}
+              </strong>{" "}
+              peças com os terceiros
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-11"
+            aria-label="Atualizar"
+            title="Atualizar"
+            disabled={loadingBoard}
+            onClick={() => void atualizarTudo()}
+          >
+            <RefreshCw className={cn(loadingBoard && "animate-spin")} />
+          </Button>
+        </div>
+
+        <div className="relative">
+          <Search
+            className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+            aria-hidden
+          />
+          <Input
+            type="search"
+            value={busca}
+            onChange={(e) => {
+              setBusca(e.target.value);
+              setRetornoPecaId(null);
+            }}
+            placeholder="Buscar romaneio ou produto"
+            aria-label="Buscar romaneio, produto ou terceiro"
+            className="h-11 border-border bg-background pl-9"
+          />
+        </div>
+
+        <nav aria-label="Terceiros" className="flex flex-col gap-1">
+          {lista.map((t) => {
+            const ativo = t.id === sel?.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                aria-current={ativo ? "true" : undefined}
+                onClick={() => selecionarTerceiro(t.id)}
+                className={cn(
+                  "flex min-h-16 w-full items-center justify-between gap-3 rounded-lg px-3 py-2.5 text-left outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                  ativo ? "bg-primary/15" : "hover:bg-primary/5"
+                )}
+              >
+                <span className="min-w-0">
+                  <span className="block truncate font-semibold">{t.nome}</span>
+                  <span className="block text-[13px] font-normal text-muted-foreground">
+                    {!t.detalhe
+                      ? loadingBoard
+                        ? "Carregando…"
+                        : "Não carregou"
+                      : t.qtdAbertos === 1
+                        ? "1 romaneio aberto"
+                        : t.qtdAbertos > 1
+                          ? `${t.qtdAbertos} romaneios abertos`
+                          : t.vazio
+                            ? "Sem romaneios"
+                            : "Tudo concluído"}
+                  </span>
+                </span>
+                <span className="text-lg font-semibold tabular-nums">
+                  {t.detalhe ? formatQty(t.detalhe.fechamento.qtd_pendente) : "—"}
+                </span>
+              </button>
+            );
+          })}
+          {lista.length === 0 && (
+            <p className="px-3 py-4 text-sm text-muted-foreground">Nada encontrado.</p>
+          )}
+        </nav>
+
+        {temTerceiroVazio && (
+          <label className="flex min-h-11 cursor-pointer select-none items-center gap-2 px-3 text-sm font-normal text-muted-foreground">
+            <Checkbox checked={ocultarVazios} onCheckedChange={(c) => setOcultarVazios(c === true)} />
+            Ocultar sem romaneio
+          </label>
+        )}
+
+        <div className="grid gap-2 px-3 sm:grid-cols-2 lg:grid-cols-1">
+          <Button type="button" className="h-11" onClick={() => abrirAddRomaneio(sel?.id ?? terceiros[0].id)}>
+            Enviar romaneio
+          </Button>
+          <Button type="button" variant="outline" className="h-11" onClick={() => abrirHistorico("all")}>
+            Retornos e a pagar
+          </Button>
+        </div>
+      </aside>
+
+      <section
+        ref={painelRef}
+        aria-label={sel ? `Peças com ${sel.nome}` : "Peças com o terceiro"}
+        className="flex min-w-0 flex-1 scroll-mt-16 flex-col gap-8 px-4 pb-12 pt-7 sm:px-8 xl:px-12"
+      >
+        {!sel ? (
+          <div className="space-y-3 py-12 text-center text-muted-foreground">
+            <p>Nada encontrado com essa busca ou filtro.</p>
+            <Button
+              type="button"
+              variant="outline"
+              className="h-11"
+              onClick={() => {
+                setBusca("");
+                setOcultarVazios(false);
+              }}
+            >
+              Limpar busca e filtro
+            </Button>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-end justify-between gap-x-10 gap-y-5">
+              <h2 className="min-w-0 break-words text-[1.75rem] font-semibold leading-tight tracking-tight">
+                {sel.nome}
+              </h2>
+              {fechamento && (
+                <dl className="flex flex-wrap gap-x-9 gap-y-4">
+                  <div>
+                    <dt className="text-[13px] text-muted-foreground">Ainda lá</dt>
+                    <dd className="text-[1.375rem] font-semibold leading-snug tabular-nums text-amber-800 dark:text-amber-300">
+                      {formatQty(fechamento.qtd_pendente)}
+                    </dd>
+                    <dd className="text-[13px] tabular-nums text-muted-foreground">
+                      {formatMoney(fechamento.total_mao_obra_pendente ?? 0)} quando voltar
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[13px] text-muted-foreground">Já voltou</dt>
+                    <dd className="text-[1.375rem] font-semibold leading-snug tabular-nums">
+                      {formatQty(fechamento.qtd_retornada)}
+                    </dd>
+                    <dd className="text-[13px] tabular-nums text-muted-foreground">
+                      de {formatQty(fechamento.qtd_enviada)} enviadas
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[13px] text-muted-foreground">
+                      A pagar, {formatPeriodo(periodoInicio, periodoFim)}
+                    </dt>
+                    <dd className="text-[1.375rem] font-semibold leading-snug tabular-nums">{aPagarSel}</dd>
+                    <dd>
+                      <button
+                        type="button"
+                        className="rounded-sm text-[13px] font-normal underline underline-offset-2 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                        onClick={() => abrirHistorico(String(sel.id))}
+                      >
+                        Filtrar e selecionar
+                      </button>
+                    </dd>
+                  </div>
+                </dl>
+              )}
+            </div>
+
+            {!sel.detalhe ? (
+              <p className="py-8 text-muted-foreground">
+                {loadingBoard ? "Carregando…" : "Não foi possível carregar este terceiro. Clique em Atualizar."}
+              </p>
+            ) : (
+              <>
+                {sel.abertos.map(renderRomaneio)}
+
+                {sel.abertos.length === 0 && (
+                  <p className="text-muted-foreground">
+                    {sel.vazio
+                      ? "Nenhuma peça enviada ainda. Use Enviar romaneio para começar."
+                      : sel.qtdAbertos > 0
+                        ? "Nenhum romaneio aberto com essa busca."
+                        : "Tudo já voltou. Nenhum romaneio aberto."}
+                  </p>
+                )}
+
+                {estoquePorCategoria.length > 0 && (
+                  <div>
+                    <BotaoSecao
+                      aberto={mostrarEstoque}
+                      onClick={() => setMostrarEstoque((v) => !v)}
+                      titulo="Total por produto"
+                    />
+                    {mostrarEstoque && (
+                      <div className="space-y-4 border-t pt-2">
+                        {estoquePorCategoria.map((g) => (
+                          <div key={`${g.categoriaId ?? "s"}:${g.categoriaNome}`}>
+                            <div className="flex items-baseline justify-between gap-4 border-b border-foreground/20 pb-1.5">
+                              <h4 className="text-sm font-semibold tracking-wide">{g.categoriaNome}</h4>
+                              <span className="text-[13px] font-semibold tabular-nums text-muted-foreground">
+                                {formatQty(g.total)}
+                              </span>
+                            </div>
+                            <ul>
+                              {g.itens.map((p) => (
+                                <li
+                                  key={p.key}
+                                  className="flex items-baseline justify-between gap-4 border-b py-2.5"
+                                >
+                                  <span className="min-w-0 break-words">
+                                    {p.nome}{" "}
+                                    <span className="text-[13px] text-muted-foreground">
+                                      {p.romaneios === 1 ? "em 1 romaneio" : `em ${p.romaneios} romaneios`}
+                                    </span>
+                                  </span>
+                                  <span className="font-semibold tabular-nums">{formatQty(p.quantidade)}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </div>
-                </section>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                )}
+
+                {sel.concluidos.length > 0 && (
+                  <div>
+                    <BotaoSecao
+                      aberto={concluidosVisiveis}
+                      onClick={() => setMostrarConcluidos((v) => !v)}
+                      titulo={`Romaneios concluídos (${sel.concluidos.length})`}
+                    />
+                    {concluidosVisiveis && (
+                      <div className="flex flex-col gap-8 pt-3">{sel.concluidos.map(renderRomaneio)}</div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </>
+        )}
+      </section>
 
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
-        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
+        <DialogContent className="sm:max-w-3xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
-              Adicionar romaneio
+              Enviar romaneio
               {terceiroId
                 ? ` — ${terceiros.find((t) => String(t.id) === terceiroId)?.nome || ""}`
                 : ""}
@@ -1696,70 +1695,7 @@ export function Terceirizacao() {
               Cancelar
             </Button>
             <Button type="button" onClick={handleAdicionar} disabled={salvando || !compraId}>
-              {salvando ? "Salvando…" : "Adicionar ao terceiro"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={retornoOpen} onOpenChange={setRetornoOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Registrar retorno</DialogTitle>
-          </DialogHeader>
-          {retornoPeca && (
-            <div className="space-y-3">
-              <p className="text-sm">
-                <span className="font-medium">{retornoPeca.produto_nome}</span>
-                {retornoPeca.compra_id != null ? (
-                  <span className="text-muted-foreground"> · romaneio #{retornoPeca.compra_id}</span>
-                ) : null}
-              </p>
-              <div className="grid grid-cols-2 gap-2 text-sm">
-                <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.08] p-2.5">
-                  <div className="text-xs text-amber-900/80 dark:text-amber-200/90">Estocado neste romaneio</div>
-                  <div className="text-lg font-bold tabular-nums text-amber-800 dark:text-amber-300">
-                    {formatQty(retornoPeca.quantidade_no_terceiro)}
-                  </div>
-                </div>
-                <div className="rounded-lg border p-2.5">
-                  <div className="text-xs text-muted-foreground">Mesmo produto em outros</div>
-                  <div className="text-lg font-bold tabular-nums">
-                    {formatQty(disponivelMesmoProdutoOutros)}
-                  </div>
-                </div>
-              </div>
-              <div className="space-y-2">
-                <Label>Quantidade que está retornando agora</Label>
-                <Input
-                  value={retornoQtd}
-                  onChange={(e) => setRetornoQtd(e.target.value)}
-                  inputMode="numeric"
-                  className="h-11 text-base"
-                  autoFocus
-                />
-              </div>
-              {avisoRetorno && (
-                <div
-                  className={cn(
-                    "flex gap-2 rounded-md border p-3 text-sm",
-                    avisoRetorno.tipo === "excede"
-                      ? "border-destructive/40 bg-destructive/5 text-destructive"
-                      : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200"
-                  )}
-                >
-                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <p>{avisoRetorno.texto}</p>
-                </div>
-              )}
-            </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setRetornoOpen(false)}>
-              Cancelar
-            </Button>
-            <Button type="button" onClick={confirmarRetorno} disabled={acaoId != null}>
-              Confirmar retorno
+              {salvando ? "Salvando…" : "Enviar ao terceiro"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1794,224 +1730,571 @@ export function Terceirizacao() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={rapidoOpen} onOpenChange={setRapidoOpen}>
-        <DialogContent className="max-w-lg">
+      <Dialog open={editProdOpen} onOpenChange={setEditProdOpen}>
+        <DialogContent>
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <PackagePlus className="h-5 w-5 text-primary" />
-              Registrar retorno
-            </DialogTitle>
+            <DialogTitle>Trocar produto na terceirização</DialogTitle>
           </DialogHeader>
-          <div className="space-y-4">
-            <p className="text-sm text-muted-foreground">
-              Anote o retorno sem navegar nas colunas: escolha o romaneio, o produto e a quantidade.
-            </p>
-
-            {pecasPendentes.length === 0 ? (
-              <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
-                Não há peças pendentes no momento.
+          {editProdPeca && (
+            <div className="space-y-4">
+              <p className="text-sm text-muted-foreground">
+                O item neste romaneio da terceirização passa a aparecer com o novo nome (ex.: 45x11 →
+                40x10) e o estoque do terceiro acompanha. A compra em si continua com{" "}
+                <strong>{editProdPeca.produto_original_nome || editProdPeca.produto_nome}</strong>.
+              </p>
+              <div className="space-y-2">
+                <Label>Como aparece no romaneio agora</Label>
+                <p className="text-sm font-medium">{editProdPeca.produto_nome}</p>
               </div>
+              <div className="space-y-2">
+                <Label>Passar a aparecer como</Label>
+                <SearchableSelect
+                  value={editProdId}
+                  onValueChange={setEditProdId}
+                  options={produtosOpts}
+                  placeholder="Ex.: Ripado 40x10…"
+                  searchPlaceholder="Buscar produto…"
+                  emptyHint="Nenhum produto"
+                />
+              </div>
+            </div>
+          )}
+          <DialogFooter className="flex-col gap-2 sm:flex-row sm:justify-between">
+            {editProdPeca?.produto_alterado ? (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={editProdSalvando}
+                onClick={() => {
+                  if (editProdPeca?.produto_original_id != null) {
+                    setEditProdId(String(editProdPeca.produto_original_id));
+                  }
+                }}
+              >
+                Usar o da compra
+              </Button>
+            ) : (
+              <span />
+            )}
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" onClick={() => setEditProdOpen(false)}>
+                Cancelar
+              </Button>
+              <Button type="button" disabled={editProdSalvando} onClick={() => void salvarTrocarProduto()}>
+                {editProdSalvando ? "Salvando…" : "Salvar"}
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={removerAlvo != null} onOpenChange={(o) => !o && setRemoverAlvo(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remover registro?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Remove o vínculo de <strong>{removerAlvo?.peca.produto_nome}</strong> com o romaneio{" "}
+              {removerAlvo?.romaneio}.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (removerAlvo) void removerRegistro(removerAlvo.peca.id);
+              }}
+            >
+              Remover
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <Sheet open={historicoOpen} onOpenChange={setHistoricoOpen}>
+        <SheetContent className="flex w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
+          <SheetHeader className="shrink-0 border-b px-4 py-4 pr-12">
+            <SheetTitle>Retornos e a pagar</SheetTitle>
+            <SheetDescription>
+              Filtre por data e romaneio, marque o que foi entregue e veja quanto deve.
+            </SheetDescription>
+          </SheetHeader>
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4 pb-8">
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label htmlFor="historico-de" className="text-[13px] font-normal">
+                    De
+                  </Label>
+                  <Input
+                    id="historico-de"
+                    type="date"
+                    className="h-11"
+                    value={periodoInicio}
+                    onChange={(e) => setPeriodoInicio(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="historico-ate" className="text-[13px] font-normal">
+                    Até
+                  </Label>
+                  <Input
+                    id="historico-ate"
+                    type="date"
+                    className="h-11"
+                    value={periodoFim}
+                    onChange={(e) => setPeriodoFim(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="historico-terceiro" className="text-[13px] font-normal">
+                  Terceiro
+                </Label>
+                <SearchableSelect
+                  triggerId="historico-terceiro"
+                  value={historicoTerceiroId}
+                  onValueChange={(v) => {
+                    setHistoricoTerceiroId(v || "all");
+                    setHistoricoRomaneioKey("all");
+                  }}
+                  options={terceiroFiltroOptions}
+                  placeholder="Todos os terceiros"
+                  searchPlaceholder="Buscar terceiro…"
+                  emptyHint="Nenhum terceiro"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="historico-romaneio" className="text-[13px] font-normal">
+                  Romaneio
+                </Label>
+                <SearchableSelect
+                  triggerId="historico-romaneio"
+                  value={historicoRomaneioKey}
+                  onValueChange={(v) => setHistoricoRomaneioKey(v || "all")}
+                  options={romaneioFiltroOptions}
+                  placeholder="Todos os romaneios"
+                  searchPlaceholder="Nº do romaneio…"
+                  emptyHint="Nenhum romaneio"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[13px] font-normal">Situação</Label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: "aberto", label: "Em aberto" },
+                      { id: "pago", label: "Pagos" },
+                      { id: "all", label: "Todos" },
+                    ] as const
+                  ).map((opt) => (
+                    <Button
+                      key={opt.id}
+                      type="button"
+                      variant={historicoFiltroPago === opt.id ? "default" : "outline"}
+                      className="h-10"
+                      onClick={() => setHistoricoFiltroPago(opt.id)}
+                    >
+                      {opt.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" className="h-11 flex-1" onClick={aplicarSemanaAtual}>
+                  Esta semana
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-11 flex-1"
+                  disabled={historicoLoading || !periodoValido}
+                  onClick={() => {
+                    void carregarHistorico();
+                    void carregarResumo();
+                  }}
+                >
+                  Atualizar
+                </Button>
+              </div>
+            </div>
+
+            {!periodoValido ? (
+              <p role="alert" className="text-sm text-destructive">
+                Preencha as duas datas. A inicial não pode ser depois da final.
+              </p>
+            ) : historicoLoading ? (
+              <p className="py-10 text-center text-sm text-muted-foreground">Carregando…</p>
+            ) : !historicoResumo ? (
+              <p className="py-10 text-center text-sm text-muted-foreground">
+                Não foi possível carregar. Clique em Atualizar.
+              </p>
             ) : (
               <>
-                <div className="space-y-2">
-                  <Label>Terceiro</Label>
-                  <SearchableSelect
-                    value={rapidoTerceiroId}
-                    onValueChange={(v) => {
-                      setRapidoTerceiroId(v);
-                      setRapidoRomaneioKey("");
-                      setRapidoPecaId("");
-                      setRapidoQtd("");
-                    }}
-                    options={rapidoTerceiroOptions}
-                    placeholder="Selecionar terceiro…"
-                    searchPlaceholder="Pesquisar terceiro…"
-                  />
-                </div>
-
-                <div className="space-y-2">
-                  <Label>Romaneio</Label>
-                  <SearchableSelect
-                    value={rapidoRomaneioKey}
-                    onValueChange={(v) => {
-                      setRapidoRomaneioKey(v);
-                      setRapidoPecaId("");
-                      setRapidoQtd("");
-                    }}
-                    options={rapidoRomaneioOptions}
-                    placeholder={rapidoTerceiroId ? "Selecionar romaneio…" : "Escolha o terceiro primeiro"}
-                    searchPlaceholder="Nº do romaneio…"
-                    disabled={!rapidoTerceiroId}
-                    emptyHint="Nenhum romaneio pendente neste terceiro"
-                  />
-                </div>
-
-                <div className="space-y-2">
-                  <Label>Produto</Label>
-                  <SearchableSelect
-                    value={rapidoPecaId}
-                    onValueChange={(v) => {
-                      setRapidoPecaId(v);
-                      const peca = pecasPendentes.find((p) => String(p.peca_id) === v);
-                      setRapidoQtd(peca ? String(peca.quantidade_no_terceiro) : "");
-                    }}
-                    options={rapidoProdutoOptions}
-                    placeholder={rapidoRomaneioKey ? "Selecionar produto…" : "Escolha o romaneio primeiro"}
-                    searchPlaceholder="Produto…"
-                    disabled={!rapidoRomaneioKey}
-                    emptyHint="Nenhum produto pendente neste romaneio"
-                  />
-                </div>
-
-                {rapidoPecaSel && (
-                  <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.07] px-3 py-2.5 text-sm space-y-1">
-                    <div className="flex justify-between gap-2">
-                      <span className="text-amber-900/85 dark:text-amber-200/90">Estocado terceiro</span>
-                      <span className="font-bold tabular-nums text-amber-800 dark:text-amber-300 text-base">
-                        {formatQty(rapidoPecaSel.quantidade_no_terceiro)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between gap-2 text-xs text-muted-foreground">
-                      <span>Já retornou deste item</span>
-                      <span className="tabular-nums text-emerald-700 dark:text-emerald-400 font-medium">
-                        {formatQty(rapidoPecaSel.quantidade_retornada)}
-                      </span>
-                    </div>
+                <dl className="grid grid-cols-2 gap-3 rounded-xl border bg-muted/40 px-3 py-3">
+                  <div>
+                    <dt className="text-[13px] text-muted-foreground">Em aberto (período)</dt>
+                    <dd className="text-xl font-semibold tabular-nums">
+                      {formatMoney(historicoResumo.valor_em_aberto ?? historicoResumo.valor_mao_obra_total)}
+                    </dd>
+                    <dd className="text-[11px] text-muted-foreground">
+                      {formatQty(historicoResumo.quantidade_em_aberto ?? historicoResumo.quantidade)} peça(s)
+                    </dd>
                   </div>
+                  <div className="text-right">
+                    <dt className="text-[13px] text-muted-foreground">Selecionado</dt>
+                    <dd className="text-xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                      {formatMoney(historicoSelecao.valor)}
+                    </dd>
+                    <dd className="text-[11px] text-muted-foreground">
+                      {historicoSelecao.itens} item(ns) · {formatQty(historicoSelecao.quantidade)} pç
+                    </dd>
+                  </div>
+                </dl>
+
+                {historicoRomaneioKey !== "all" && (
+                  <Button
+                    type="button"
+                    className="h-11 w-full"
+                    disabled={marcandoPago}
+                    onClick={() => setConfirmarPagarRomaneioId(Number(historicoRomaneioKey))}
+                  >
+                    Pagar romaneio inteiro
+                  </Button>
                 )}
 
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-2">
-                    <Label>Quantidade retornada agora</Label>
-                    <Input
-                      value={rapidoQtd}
-                      onChange={(e) => setRapidoQtd(e.target.value)}
-                      inputMode="numeric"
-                      placeholder="0"
-                      className="h-11 text-base"
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>Data do retorno</Label>
-                    <Input
-                      type="date"
-                      value={rapidoData}
-                      onChange={(e) => setRapidoData(e.target.value || getTodayLocalISO())}
-                    />
-                  </div>
-                </div>
+                {historico.length === 0 ? (
+                  <p className="py-8 text-center text-sm text-muted-foreground">
+                    Nenhum retorno neste filtro.
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                      <label className="flex min-h-10 cursor-pointer select-none items-center gap-2 text-sm">
+                        <Checkbox
+                          checked={
+                            historicoSelecao.todos
+                              ? true
+                              : historicoSelecao.alguns
+                                ? "indeterminate"
+                                : false
+                          }
+                          onCheckedChange={(c) => marcarTodosHistorico(c === true)}
+                        />
+                        Marcar tudo
+                      </label>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-9"
+                        disabled={historicoSelecao.itens === 0}
+                        onClick={() => marcarTodosHistorico(false)}
+                      >
+                        Limpar seleção
+                      </Button>
+                    </div>
 
-                <div className="space-y-2">
-                  <Label>Observação (opcional)</Label>
-                  <Input
-                    value={rapidoObs}
-                    onChange={(e) => setRapidoObs(e.target.value)}
-                    placeholder="Ex.: parcial da manhã, conferido…"
-                    maxLength={255}
-                  />
-                </div>
+                    <ul className="space-y-0">
+                      {historico.map((h) => {
+                        const marcado = !!historicoSelecionados[h.id];
+                        const valorItem =
+                          h.valor_mao_obra_total ?? (h.valor_mao_obra || 0) * h.quantidade;
+                        return (
+                          <li key={h.id} className="border-b">
+                            <div className={cn("flex gap-3 py-3", !marcado && "opacity-55")}>
+                              <Checkbox
+                                className="mt-1"
+                                checked={marcado}
+                                onCheckedChange={(c) =>
+                                  setHistoricoSelecionados((prev) => ({
+                                    ...prev,
+                                    [h.id]: c === true,
+                                  }))
+                                }
+                              />
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="break-words text-sm font-medium">
+                                        {h.produto_nome || "Produto"}
+                                      </span>
+                                      {h.pago ? (
+                                        <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300">
+                                          Pago
+                                        </span>
+                                      ) : (
+                                        <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-900 dark:bg-amber-900/40 dark:text-amber-200">
+                                          Em aberto
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[13px] text-muted-foreground">
+                                      {h.terceiro_nome}
+                                      {h.numero_venda_fornecedor
+                                        ? `, romaneio ${h.numero_venda_fornecedor}`
+                                        : h.compra_id != null
+                                          ? `, compra #${h.compra_id}`
+                                          : ""}
+                                    </div>
+                                  </div>
+                                  <div className="flex shrink-0 flex-col items-end gap-1">
+                                    <div className="text-right tabular-nums">
+                                      <div className="text-sm font-semibold">{formatQty(h.quantidade)}</div>
+                                      <div className="text-[13px] font-medium">{formatMoney(valorItem)}</div>
+                                    </div>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-8 px-2 text-xs"
+                                      onClick={() => abrirEditarHistorico(h)}
+                                    >
+                                      Editar
+                                    </Button>
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                                  <span>Voltou em {formatDateBr(h.data_retorno)}</span>
+                                  {h.pago && h.pago_em ? (
+                                    <span>· pago em {formatDateTimeBr(h.pago_em)}</span>
+                                  ) : null}
+                                </div>
+                                {h.observacao ? (
+                                  <p className="break-words text-[13px]">{h.observacao}</p>
+                                ) : null}
+                              </div>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </>
+                )}
+                {(historicoResumo.total_registros ?? 0) > historico.length && (
+                  <p className="text-[13px] text-muted-foreground">
+                    A lista mostra {formatQty(historico.length)} de {formatQty(historicoResumo.total_registros ?? 0)}{" "}
+                    retornos. A seleção usa só os itens listados.
+                  </p>
+                )}
               </>
             )}
           </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setRapidoOpen(false)}>
-              Cancelar
-            </Button>
-            <Button
-              type="button"
-              onClick={confirmarRapido}
-              disabled={rapidoSalvando || !rapidoPecaSel || pecasPendentes.length === 0}
-              className="gap-1.5"
+
+          {!historicoLoading && historico.length > 0 && (
+            <div className="shrink-0 space-y-2 border-t bg-background px-4 py-3">
+              <div className="flex items-end justify-between gap-3">
+                <div>
+                  <div className="text-[11px] uppercase tracking-wide text-muted-foreground">
+                    Total selecionado
+                  </div>
+                  <div className="text-2xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                    {formatMoney(historicoSelecao.valor)}
+                  </div>
+                </div>
+                <div className="text-right text-sm tabular-nums text-muted-foreground">
+                  {formatQty(historicoSelecao.quantidade)} peça(s)
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  className="h-11 flex-1"
+                  disabled={marcandoPago || !historicoSelecao.temAberto}
+                  onClick={() => void marcarSelecionadosPago(true)}
+                >
+                  {marcandoPago ? "Salvando…" : "Marcar selecionados como pago"}
+                </Button>
+                {historicoSelecao.temPago && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-11"
+                    disabled={marcandoPago}
+                    onClick={() => void marcarSelecionadosPago(false)}
+                  >
+                    Desfazer pago
+                  </Button>
+                )}
+              </div>
+              {historicoSelecao.compraIds.length === 1 && historicoRomaneioKey === "all" && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="h-11 w-full"
+                  disabled={marcandoPago}
+                  onClick={() => setConfirmarPagarRomaneioId(historicoSelecao.compraIds[0])}
+                >
+                  Pagar romaneio inteiro (#{historicoSelecao.compraIds[0]})
+                </Button>
+              )}
+            </div>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      <AlertDialog
+        open={confirmarPagarRomaneioId != null}
+        onOpenChange={(o) => !o && setConfirmarPagarRomaneioId(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Marcar romaneio como pago?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Isso marca <strong>todas</strong> as entradas do romaneio{" "}
+              <strong>{labelRomaneioConfirmacao}</strong> como pagas — inclusive as de outras
+              datas, não só as do período filtrado. Essa ação pode ser desfeita depois.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={marcandoPago}>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={marcandoPago || confirmarPagarRomaneioId == null}
+              onClick={(e) => {
+                e.preventDefault();
+                if (confirmarPagarRomaneioId != null) void pagarRomaneioInteiro(confirmarPagarRomaneioId);
+              }}
             >
-              <PackageCheck className="h-4 w-4" />
-              {rapidoSalvando ? "Salvando…" : "Registrar retorno"}
+              {marcandoPago ? "Salvando…" : "Confirmar pagamento"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <Dialog
+        open={escolhendoHistOpen}
+        onOpenChange={(o) => {
+          setEscolhendoHistOpen(o);
+          if (!o) setEditHistLista([]);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Qual retorno corrigir?</DialogTitle>
+          </DialogHeader>
+          <ul className="max-h-[50vh] space-y-0 overflow-y-auto border-t">
+            {editHistLista.map((h) => (
+              <li key={h.id} className="border-b">
+                <button
+                  type="button"
+                  className="flex w-full items-start justify-between gap-3 py-3 text-left outline-none hover:bg-muted/50 focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  onClick={() => abrirEditarHistorico(h)}
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium">
+                      {formatQty(h.quantidade)} peça(s) · {formatDateBr(h.data_retorno)}
+                    </div>
+                    <div className="text-[13px] text-muted-foreground">
+                      {h.pago ? "Pago" : "Em aberto"}
+                      {h.observacao ? ` · ${h.observacao}` : ""}
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-sm font-medium tabular-nums">
+                    {formatMoney(h.valor_mao_obra_total ?? (h.valor_mao_obra || 0) * h.quantidade)}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setEscolhendoHistOpen(false)}>
+              Cancelar
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      <Sheet open={historicoOpen} onOpenChange={setHistoricoOpen}>
-        <SheetContent className="w-full sm:max-w-md overflow-y-auto">
-          <SheetHeader>
-            <SheetTitle className="flex items-center gap-2">
-              <History className="h-5 w-5" />
-              Histórico de retornos
-            </SheetTitle>
-            <SheetDescription>
-              Usa o período e os filtros da tela. Mostra quantidade e valor de MO a pagar.
-            </SheetDescription>
-          </SheetHeader>
-          <div className="mt-4 space-y-3 pb-6">
-            {historicoResumo && (
-              <div className="rounded-lg border bg-muted/30 px-3 py-2.5 grid grid-cols-2 gap-2">
-                <div>
-                  <div className="text-[10px] uppercase text-muted-foreground">Retornou</div>
-                  <div className="font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                    {formatQty(historicoResumo.quantidade)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[10px] uppercase text-muted-foreground">A pagar</div>
-                  <div className="font-bold tabular-nums">
-                    {formatMoney(historicoResumo.valor_mao_obra_total)}
-                  </div>
-                </div>
+      <Dialog open={editHistOpen} onOpenChange={setEditHistOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Corrigir retorno</DialogTitle>
+          </DialogHeader>
+          {editHistItem && (
+            <div className="space-y-4">
+              <div>
+                <p className="text-sm font-medium">{editHistItem.produto_nome}</p>
+                <p className="text-[13px] text-muted-foreground">
+                  {editHistItem.terceiro_nome}
+                  {editHistItem.numero_venda_fornecedor
+                    ? ` · romaneio ${editHistItem.numero_venda_fornecedor}`
+                    : editHistItem.compra_id != null
+                      ? ` · compra #${editHistItem.compra_id}`
+                      : ""}
+                </p>
               </div>
-            )}
-            <div className="flex justify-end">
-              <Button type="button" variant="outline" size="sm" onClick={carregarHistorico} disabled={historicoLoading}>
-                Atualizar
+              <div className="space-y-2">
+                <Label>Quantidade retornada</Label>
+                <Input
+                  value={editHistQtd}
+                  onChange={(e) => setEditHistQtd(e.target.value)}
+                  inputMode="numeric"
+                  className="h-11 text-base"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  Ajuste se digitou a quantidade errada. O saldo no terceiro é atualizado junto.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <Label>Data do retorno</Label>
+                <Input
+                  type="date"
+                  value={editHistData}
+                  onChange={(e) => setEditHistData(e.target.value || getTodayLocalISO())}
+                  className="h-11"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>Observação</Label>
+                <Input
+                  value={editHistObs}
+                  onChange={(e) => setEditHistObs(e.target.value)}
+                  maxLength={255}
+                />
+              </div>
+            </div>
+          )}
+          <DialogFooter className="flex-col gap-2 sm:flex-row sm:justify-between">
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={editHistSalvando}
+              onClick={() => void excluirHistorico()}
+            >
+              Excluir anotação
+            </Button>
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" onClick={() => setEditHistOpen(false)}>
+                Cancelar
+              </Button>
+              <Button type="button" disabled={editHistSalvando} onClick={() => void salvarEditarHistorico()}>
+                {editHistSalvando ? "Salvando…" : "Salvar"}
               </Button>
             </div>
-            {historicoLoading ? (
-              <p className="text-sm text-muted-foreground text-center py-10">Carregando…</p>
-            ) : historico.length === 0 ? (
-              <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
-                Nenhuma anotação no período/filtros. Use <strong>Registrar retorno</strong> ou ajuste as datas.
-              </div>
-            ) : (
-              <ol className="relative space-y-0 border-l border-border/70 ml-2">
-                {historico.map((h) => (
-                  <li key={h.id} className="relative pl-5 pb-5 last:pb-0">
-                    <span className="absolute -left-1.5 top-1.5 h-3 w-3 rounded-full border-2 border-background bg-emerald-500" />
-                    <div className="rounded-xl border bg-card p-3 space-y-1.5 shadow-sm">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="font-medium text-sm truncate">{h.produto_nome || "Produto"}</div>
-                          <div className="text-[11px] text-muted-foreground">
-                            {h.terceiro_nome}
-                            {h.numero_venda_fornecedor
-                              ? ` · Nº ${h.numero_venda_fornecedor}`
-                              : h.compra_id != null
-                                ? ` · compra #${h.compra_id}`
-                                : ""}
-                          </div>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                            +{formatQty(h.quantidade)}
-                          </div>
-                          <div className="text-[11px] font-semibold tabular-nums">
-                            {formatMoney(h.valor_mao_obra_total ?? (h.valor_mao_obra || 0) * h.quantidade)}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-                        <span>Anotado {formatDateTimeBr(h.criado_em)}</span>
-                        <span>Retorno {formatDateBr(h.data_retorno)}</span>
-                        {h.usuario_nome ? <span>{h.usuario_nome}</span> : null}
-                      </div>
-                      {h.observacao ? (
-                        <p className="text-xs text-muted-foreground border-t pt-1.5">{h.observacao}</p>
-                      ) : null}
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            )}
-          </div>
-        </SheetContent>
-      </Sheet>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
+  );
+}
+
+function BotaoSecao({
+  aberto,
+  onClick,
+  titulo,
+}: {
+  aberto: boolean;
+  onClick: () => void;
+  titulo: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={aberto}
+      onClick={onClick}
+      className="flex min-h-11 items-center gap-2 rounded-md pr-2 text-left font-semibold outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+    >
+      <ChevronRight className={cn("size-4 shrink-0 transition-transform", aberto && "rotate-90")} aria-hidden />
+      {titulo}
+    </button>
   );
 }
