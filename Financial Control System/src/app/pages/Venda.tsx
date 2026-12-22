@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router";
+import { retornoConferenciaSeguro } from "../lib/conferenciaRetorno";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -117,8 +119,10 @@ interface Venda {
 }
 
 export function Venda() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const retornoConferenciaRef = useRef<string | null>(null);
   const [vendas, setVendas] = useState<Venda[]>([]);
-  const [clientes, setClientes] = useState<any[]>([]);
   const [produtos, setProdutos] = useState<any[]>([]);
   const [detailVenda, setDetailVenda] = useState<Venda | null>(null);
   const [detailAdding, setDetailAdding] = useState(false);
@@ -346,6 +350,32 @@ export function Venda() {
     }
   };
 
+  const fecharDetalheVenda = () => {
+    setDetailVenda(null);
+    const retorno = retornoConferenciaRef.current;
+    retornoConferenciaRef.current = null;
+    if (retorno) navigate(retorno);
+  };
+
+  useEffect(() => {
+    const id = searchParams.get("venda");
+    if (!id) return;
+    const retorno = retornoConferenciaSeguro(searchParams.get("retorno"));
+    if (retorno) retornoConferenciaRef.current = retorno;
+    void openDetail({ id: Number(id) } as Venda);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("venda");
+        next.delete("retorno");
+        return next;
+      },
+      { replace: true }
+    );
+    // Abre uma vez por clique no atalho (?venda=).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
   const salvarDataVendaNoDetalhe = () => {
     if (!detailVenda || detailVenda.cancelada) return;
     const trimmed = (editDetailDataVenda || "").trim().slice(0, 10);
@@ -405,7 +435,7 @@ export function Venda() {
       await api.copiarVenda(String(detailVenda.id));
       toast.success("Venda copiada com sucesso");
       await loadData();
-      setDetailVenda(null);
+      fecharDetalheVenda();
     } catch {
       toast.error("Erro ao copiar venda");
     }
@@ -1602,7 +1632,7 @@ export function Venda() {
         </TabsContent>
       </Tabs>
 
-      <Dialog open={!!detailVenda} onOpenChange={(open) => !open && setDetailVenda(null)}>
+      <Dialog open={!!detailVenda} onOpenChange={(open) => !open && fecharDetalheVenda()}>
         <DialogContent className="flex max-h-[90vh] w-[min(56rem,calc(100vw-2rem))] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(56rem,96vw)]">
           {detailVenda && (
             <>
@@ -2016,7 +2046,7 @@ export function Venda() {
                     <Copy className="size-4 mr-2" />
                     Copiar venda
                   </Button>
-                  <Button variant="default" onClick={() => setDetailVenda(null)}>
+                  <Button variant="default" onClick={() => fecharDetalheVenda()}>
                     Fechar
                   </Button>
                 </div>
@@ -2067,7 +2097,7 @@ export function Venda() {
           await api.deleteVenda(String(detailVenda.id), motivo);
           toast.success("Venda cancelada");
           await loadData();
-          setDetailVenda(null);
+          fecharDetalheVenda();
         }}
       />
 

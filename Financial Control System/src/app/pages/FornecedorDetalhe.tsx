@@ -1,5 +1,6 @@
-import React, { Fragment, useEffect, useState, type FormEvent } from "react";
+import React, { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams } from "react-router";
+import { lerConferencia, limparConferencia, salvarConferencia } from "../lib/conferenciaRetorno";
 import { api } from "../lib/api";
 import { formatDateOnly, getTodayLocalISO, parseDateOnlyToTime, formatCurrencyBrl } from "../lib/format";
 import { useAuth } from "../contexts/AuthContext";
@@ -167,6 +168,8 @@ export function FornecedorDetalhe() {
   const [selectedCompraIds, setSelectedCompraIds] = useState<Set<string>>(new Set());
   const [comprasPage, setComprasPage] = useState(1);
   const [historicoPage, setHistoricoPage] = useState(1);
+  const pularResetPaginaRef = useRef(false);
+  const scrollRestaurarRef = useRef<number | null>(null);
   const [marcacaoSaving, setMarcacaoSaving] = useState<string | null>(null);
   const [editPagamentoOpen, setEditPagamentoOpen] = useState(false);
   const [editPagamentoId, setEditPagamentoId] = useState<number | null>(null);
@@ -231,9 +234,38 @@ export function FornecedorDetalhe() {
   }, [id]);
 
   useEffect(() => {
+    if (pularResetPaginaRef.current) {
+      pularResetPaginaRef.current = false;
+      return;
+    }
     setComprasPage(1);
     setHistoricoPage(1);
   }, [periodo, dataInicio, dataFim]);
+
+  useEffect(() => {
+    if (!id) return;
+    const saved = lerConferencia("fornecedor", id);
+    if (!saved) return;
+    const mudaFiltro = saved.periodo !== periodo || saved.dataInicio !== dataInicio || saved.dataFim !== dataFim;
+    if (mudaFiltro) pularResetPaginaRef.current = true;
+    if (saved.periodo === "todos" || saved.periodo === "semana" || saved.periodo === "mes" || saved.periodo === "personalizado") {
+      setPeriodo(saved.periodo);
+    }
+    setDataInicio(saved.dataInicio);
+    setDataFim(saved.dataFim);
+    setSelectedCompraIds(new Set(saved.selectedIds));
+    setComprasPage(saved.page);
+    scrollRestaurarRef.current = saved.scrollY;
+    const t = window.setTimeout(() => limparConferencia("fornecedor", id), 0);
+    return () => window.clearTimeout(t);
+  }, [id]);
+
+  useEffect(() => {
+    if (loading || scrollRestaurarRef.current == null) return;
+    const y = scrollRestaurarRef.current;
+    scrollRestaurarRef.current = null;
+    requestAnimationFrame(() => window.scrollTo(0, y));
+  }, [loading, data]);
 
   const handleSaveProdutoPreco = async (produtoId: number, novoValorStr: string) => {
     const v = parseFloat(novoValorStr.replace(",", "."));
@@ -1314,8 +1346,30 @@ export function FornecedorDetalhe() {
                             <TableCell className="text-muted-foreground align-top">{formatDateOnly(g.dataRef)}</TableCell>
                             <TableCell className="min-w-0 align-top whitespace-normal">
                               <div className="space-y-0.5">
-                                <span className="block font-medium break-words" title={rotuloOrdemFornecedor(g.ordemId!, g.numeroVendaFornecedor)}>
-                                  {rotuloOrdemFornecedor(g.ordemId!, g.numeroVendaFornecedor)}
+                                <span className="flex items-center gap-1" title={rotuloOrdemFornecedor(g.ordemId!, g.numeroVendaFornecedor)}>
+                                  <span className="min-w-0 font-medium break-words">
+                                    {rotuloOrdemFornecedor(g.ordemId!, g.numeroVendaFornecedor)}
+                                  </span>
+                                  <Button asChild variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground">
+                                    <Link
+                                      to={`/compra?ordem=${g.ordemId}&retorno=${encodeURIComponent(`/fornecedores/${id}`)}`}
+                                      title="Editar esta ordem"
+                                      aria-label={`Editar ordem ${g.ordemId}`}
+                                      onClick={() => {
+                                        if (!id) return;
+                                        salvarConferencia("fornecedor", id, {
+                                          selectedIds: [...selectedCompraIds],
+                                          periodo,
+                                          dataInicio,
+                                          dataFim,
+                                          page: comprasPage,
+                                          scrollY: window.scrollY,
+                                        });
+                                      }}
+                                    >
+                                      <Pencil className="size-3.5" />
+                                    </Link>
+                                  </Button>
                                 </span>
                                 <span className="block text-xs text-muted-foreground">
                                   {g.lines.length} item(ns) nesta compra

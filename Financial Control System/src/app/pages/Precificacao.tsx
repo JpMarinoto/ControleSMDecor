@@ -31,10 +31,11 @@ import {
   calcularVendaBrutaPorLucroTiktok,
   calcularVendaBrutaPorLucroPercentTiktok,
 } from "../data/tiktokTaxas";
-import { Tag, Plus, Trash2, ExternalLink, Copy, Pencil, ChevronDown, ChevronRight, ChevronUp, Music2 } from "lucide-react";
+import { Tag, Plus, Trash2, ExternalLink, Copy, Pencil, ChevronDown, ChevronRight, ChevronUp, Music2, Download } from "lucide-react";
 import { toast } from "sonner";
 import { api, type PrecificacaoShopeeApiRow, type PrecificacaoTiktokApiRow, type PrecificacaoUsuarioOption } from "../lib/api";
 import { useAuth } from "../contexts/AuthContext";
+import { baixarPrecificacaoExcel } from "../lib/exportarPrecificacaoExcel";
 
 /** Dono efetivo das planilhas (null = usuário logado). Chefe pode optar por outro. */
 const PrecOwnerCtx = React.createContext<number | null>(null);
@@ -452,6 +453,94 @@ export function Precificacao() {
 
   const getComissao = (vlrBruto: number) => calcularComissaoShopee(vlrBruto);
 
+  const exportarExcel = () => {
+    if (!idSelecionado) {
+      toast.error("Selecione uma precificação antes de exportar para o Excel.");
+      return;
+    }
+    const nfPct = parseNum(nfPercentGlobal) / 100;
+    const impPct = parseNum(impostoPercentGlobal) / 100;
+    const linhasExcel = linhas.map((linha) => {
+      const unidade = Math.max(1, Math.floor(parseNum(linha.unidade)));
+      const vlrUnit = parseNum(linha.vlrUnitario);
+      const emb = parseNum(linha.embalagem);
+      const etq = parseNum(linha.etiqueta);
+      const fita = parseNum(linha.fita);
+      const mo = parseNum(linha.mo);
+      const nfe = parseNum(linha.nfe);
+      const outros = parseNum(linha.outros);
+      const ttInsumos = Math.round((emb + etq + fita + mo + nfe + outros) * 100) / 100;
+      const vlrBruto = parseNum(linha.vlrVendaBruto);
+      const impostoValor =
+        vlrBruto > 0 && nfPct > 0 && impPct > 0
+          ? Math.round(vlrBruto * nfPct * impPct * 100) / 100
+          : 0;
+      const gastoTotal = Math.round((vlrUnit * unidade + ttInsumos + impostoValor) * 100) / 100;
+      const comissao = vlrBruto > 0 ? getComissao(vlrBruto) : 0;
+      const vlrLiquido = Math.round((vlrBruto - comissao) * 100) / 100;
+      const vlrFinalUni = unidade > 0 ? Math.round((vlrLiquido / unidade) * 100) / 100 : 0;
+      const lucroRs = Math.round((vlrLiquido - gastoTotal) * 100) / 100;
+      const lucroPct = vlrBruto > 0 ? lucroRs / vlrBruto : 0;
+      const roasMinimo = lucroPct > 0 ? Math.round((1 / lucroPct) * 100) / 100 : 0;
+      return [
+        linha.descricao || "",
+        unidade,
+        vlrUnit,
+        emb,
+        etq,
+        fita,
+        mo,
+        nfe,
+        outros,
+        ttInsumos,
+        impostoValor,
+        gastoTotal,
+        vlrBruto,
+        comissao,
+        vlrLiquido,
+        vlrFinalUni,
+        lucroRs,
+        Math.round(lucroPct * 10000) / 100,
+        roasMinimo,
+      ];
+    });
+    const nome = nomePrecificacao.trim() || "Precificacao Shopee";
+    baixarPrecificacaoExcel({
+      nomeArquivo: `precificacao-shopee-${nome}`,
+      planilha: "Shopee",
+      meta: [
+        ["Marketplace", "Shopee"],
+        ["Precificação", nome],
+        ["Mês", mesReferencia],
+        ["% do valor na NF", parseNum(nfPercentGlobal)],
+        ["% imposto", parseNum(impostoPercentGlobal)],
+      ],
+      cabecalho: [
+        "Descrição",
+        "Unidade",
+        "Valor unitário",
+        "Embalagem",
+        "Etiqueta",
+        "Fita",
+        "Mão de obra",
+        "NFe",
+        "Outros",
+        "Total insumos",
+        "Imposto (R$)",
+        "Gasto total",
+        "Valor venda bruto",
+        "Comissão Shopee",
+        "Valor venda líquida",
+        "Valor final unitário",
+        "Lucro (R$)",
+        "Lucro %",
+        "ROAS mínimo",
+      ],
+      linhas: linhasExcel,
+    });
+    toast.success("Arquivo Excel da precificação salvo.");
+  };
+
   // Dado um lucro alvo em R$ e o gasto total, encontra o Vlr venda bruto
   // que gera esse lucro, respeitando as faixas de comissão da Shopee.
   const calcularVendaBrutaPorLucro = (lucroTarget: number, gastoTotal: number): number | null => {
@@ -866,6 +955,18 @@ export function Precificacao() {
                     })}
                   </SelectContent>
                 </Select>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 px-2 text-[11px]"
+                  onClick={exportarExcel}
+                  disabled={!idSelecionado || precificacoesCarregando}
+                  title={idSelecionado ? "Salvar a precificação selecionada em Excel" : "Selecione uma precificação antes"}
+                >
+                  <Download className="size-3.5 mr-1" />
+                  Exportar Excel
+                </Button>
                 <Button
                   type="button"
                   variant="outline"
@@ -1619,6 +1720,103 @@ function AbaTiktok({ mesReferencia: mesGlobal }: { mesReferencia: string }) {
     }
   };
 
+  const exportarExcel = () => {
+    if (!idSelecionado) {
+      toast.error("Selecione uma precificação antes de exportar para o Excel.");
+      return;
+    }
+    const nfPct = parseNum(nfPercentGlobal) / 100;
+    const impPct = parseNum(impostoPercentGlobal) / 100;
+    const linhasExcel = linhas.map((linha) => {
+      const unidade = Math.max(1, Math.floor(parseNum(linha.unidade)));
+      const vlrUnit = parseNum(linha.vlrUnitario);
+      const emb = parseNum(linha.embalagem);
+      const etq = parseNum(linha.etiqueta);
+      const fita = parseNum(linha.fita);
+      const mo = parseNum(linha.mo);
+      const nfe = parseNum(linha.nfe);
+      const outros = parseNum(linha.outros);
+      const ttInsumos = Math.round((emb + etq + fita + mo + nfe + outros) * 100) / 100;
+      const vlrBruto = parseNum(linha.vlrVendaBruto);
+      const impostoValor =
+        vlrBruto > 0 && nfPct > 0 && impPct > 0
+          ? Math.round(vlrBruto * nfPct * impPct * 100) / 100
+          : 0;
+      const gastoTotal = Math.round((vlrUnit * unidade + ttInsumos + impostoValor) * 100) / 100;
+      const cfg = buildCfg(linha.afiliadoPercentLinha ?? "");
+      const taxas = vlrBruto > 0 ? calcularTaxasTiktok(vlrBruto, cfg) : null;
+      const taxasTotal = taxas ? taxas.total : 0;
+      const vlrLiquido = Math.round((vlrBruto - taxasTotal) * 100) / 100;
+      const vlrFinalUni = unidade > 0 ? Math.round((vlrLiquido / unidade) * 100) / 100 : 0;
+      const lucroRs = Math.round((vlrLiquido - gastoTotal) * 100) / 100;
+      const lucroPct = vlrBruto > 0 ? lucroRs / vlrBruto : 0;
+      const roasMinimo = lucroPct > 0 ? Math.round((1 / lucroPct) * 100) / 100 : 0;
+      const afilEfetivoPct =
+        linha.afiliadoPercentLinha && linha.afiliadoPercentLinha.trim() !== ""
+          ? parseNum(linha.afiliadoPercentLinha)
+          : parseNum(afiliadoPercentGlobal);
+      return [
+        linha.descricao || "",
+        unidade,
+        vlrUnit,
+        emb,
+        etq,
+        fita,
+        mo,
+        nfe,
+        outros,
+        ttInsumos,
+        impostoValor,
+        gastoTotal,
+        vlrBruto,
+        afilEfetivoPct,
+        taxasTotal,
+        vlrLiquido,
+        vlrFinalUni,
+        lucroRs,
+        Math.round(lucroPct * 10000) / 100,
+        roasMinimo,
+      ];
+    });
+    const nome = nomePrecificacao.trim() || "Precificacao TikTok";
+    baixarPrecificacaoExcel({
+      nomeArquivo: `precificacao-tiktok-${nome}`,
+      planilha: "TikTok",
+      meta: [
+        ["Marketplace", "TikTok"],
+        ["Precificação", nome],
+        ["Mês", mesReferencia],
+        ["% do valor na NF", parseNum(nfPercentGlobal)],
+        ["% imposto", parseNum(impostoPercentGlobal)],
+        ["% afiliado padrão", parseNum(afiliadoPercentGlobal)],
+      ],
+      cabecalho: [
+        "Descrição",
+        "Unidade",
+        "Valor unitário",
+        "Embalagem",
+        "Etiqueta",
+        "Fita",
+        "Mão de obra",
+        "NFe",
+        "Outros",
+        "Total insumos",
+        "Imposto (R$)",
+        "Gasto total",
+        "Valor venda bruto",
+        "% Afiliado",
+        "Taxas TikTok",
+        "Valor venda líquida",
+        "Valor final unitário",
+        "Lucro (R$)",
+        "Lucro %",
+        "ROAS mínimo",
+      ],
+      linhas: linhasExcel,
+    });
+    toast.success("Arquivo Excel da precificação salvo.");
+  };
+
   /** Helper: monta o config de taxas TikTok a partir do estado da aba + override da linha. */
   const buildCfg = (afiliadoLinha: string): TiktokTaxasConfig => {
     const afilGlobal = parseNum(afiliadoPercentGlobal) / 100;
@@ -1787,6 +1985,18 @@ function AbaTiktok({ mesReferencia: mesGlobal }: { mesReferencia: string }) {
                 })}
               </SelectContent>
             </Select>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 px-2 text-[11px]"
+              onClick={exportarExcel}
+              disabled={!idSelecionado || precificacoesCarregando}
+              title={idSelecionado ? "Salvar a precificação selecionada em Excel" : "Selecione uma precificação antes"}
+            >
+              <Download className="size-3.5 mr-1" />
+              Exportar Excel
+            </Button>
             <Button
               type="button"
               variant="outline"

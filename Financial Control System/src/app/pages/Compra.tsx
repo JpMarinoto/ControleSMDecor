@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, type FormEvent } from "react";
+import { useNavigate, useSearchParams } from "react-router";
+import { retornoConferenciaSeguro } from "../lib/conferenciaRetorno";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -434,6 +436,9 @@ function produtoElegivelCompraPronta(p: any) {
 }
 
 export function Compra() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const retornoConferenciaRef = useRef<string | null>(null);
   const [ordens, setOrdens] = useState<OrdemCompra[]>([]);
   const [produtosCompra, setProdutosCompra] = useState<any[]>([]);
   const [fornecedores, setFornecedores] = useState<any[]>([]);
@@ -712,6 +717,32 @@ export function Compra() {
     }
   };
 
+  const fecharDetalheCompra = () => {
+    setDetailCompra(null);
+    const retorno = retornoConferenciaRef.current;
+    retornoConferenciaRef.current = null;
+    if (retorno) navigate(retorno);
+  };
+
+  useEffect(() => {
+    const id = searchParams.get("ordem");
+    if (!id) return;
+    const retorno = retornoConferenciaSeguro(searchParams.get("retorno"));
+    if (retorno) retornoConferenciaRef.current = retorno;
+    void openDetail({ id } as OrdemCompra);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("ordem");
+        next.delete("retorno");
+        return next;
+      },
+      { replace: true }
+    );
+    // Abre uma vez por clique no atalho (?ordem=).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
   const aplicarPatchOrdem = async (patch: {
     ordemId: string;
     data?: string;
@@ -842,7 +873,7 @@ export function Compra() {
             await api.copiarCompra(idCopia);
             toast.success("Ordem copiada com sucesso");
             await loadData();
-            setDetailCompra(null);
+            fecharDetalheCompra();
           } catch {
             toast.error("Erro ao copiar ordem");
           }
@@ -865,7 +896,7 @@ export function Compra() {
       });
       toast.success("Item excluído");
       await loadData();
-      setDetailCompra(null);
+      fecharDetalheCompra();
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Erro ao excluir");
     }
@@ -1737,7 +1768,7 @@ export function Compra() {
         </TabsContent>
       </Tabs>
 
-      <Dialog open={!!detailCompra} onOpenChange={(open) => !open && setDetailCompra(null)}>
+      <Dialog open={!!detailCompra} onOpenChange={(open) => !open && fecharDetalheCompra()}>
         <DialogContent className="flex max-h-[90vh] w-[min(72rem,calc(100vw-1rem))] max-w-none flex-col overflow-hidden gap-0 p-0 sm:max-w-[min(72rem,calc(100vw-1.5rem))]">
           {detailCompra && (
             <>
@@ -2043,7 +2074,7 @@ export function Compra() {
                     Excluir ordem
                   </Button>
                 )}
-                <Button variant="default" onClick={() => setDetailCompra(null)}>
+                <Button variant="default" onClick={() => fecharDetalheCompra()}>
                   Fechar
                 </Button>
               </DialogFooter>

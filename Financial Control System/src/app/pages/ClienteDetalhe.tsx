@@ -1,5 +1,6 @@
 import React, { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
+import { lerConferencia, limparConferencia, salvarConferencia } from "../lib/conferenciaRetorno";
 import { api } from "../lib/api";
 import {
   formatDateOnly,
@@ -300,6 +301,8 @@ export function ClienteDetalhe() {
   const [bulkPrecoComum, setBulkPrecoComum] = useState("");
   const [bulkPrecoLoading, setBulkPrecoLoading] = useState(false);
   const [vendasPage, setVendasPage] = useState(1);
+  const pularResetPaginaRef = useRef(false);
+  const scrollRestaurarRef = useRef<number | null>(null);
 
   const loadDetalhe = () => {
     if (!id) return;
@@ -329,8 +332,37 @@ export function ClienteDetalhe() {
   }, [isChefe]);
 
   useEffect(() => {
+    if (pularResetPaginaRef.current) {
+      pularResetPaginaRef.current = false;
+      return;
+    }
     setVendasPage(1);
   }, [periodo, dataInicio, dataFim]);
+
+  useEffect(() => {
+    if (!id) return;
+    const saved = lerConferencia("cliente", id);
+    if (!saved) return;
+    const mudaFiltro = saved.periodo !== periodo || saved.dataInicio !== dataInicio || saved.dataFim !== dataFim;
+    if (mudaFiltro) pularResetPaginaRef.current = true;
+    if (saved.periodo === "todos" || saved.periodo === "semana" || saved.periodo === "mes" || saved.periodo === "personalizado") {
+      setPeriodo(saved.periodo);
+    }
+    setDataInicio(saved.dataInicio);
+    setDataFim(saved.dataFim);
+    setSelectedVendaIds(new Set(saved.selectedIds.map((x) => Number(x)).filter((n) => Number.isFinite(n))));
+    setVendasPage(saved.page);
+    scrollRestaurarRef.current = saved.scrollY;
+    const t = window.setTimeout(() => limparConferencia("cliente", id), 0);
+    return () => window.clearTimeout(t);
+  }, [id]);
+
+  useEffect(() => {
+    if (loading || scrollRestaurarRef.current == null) return;
+    const y = scrollRestaurarRef.current;
+    scrollRestaurarRef.current = null;
+    requestAnimationFrame(() => window.scrollTo(0, y));
+  }, [loading, data]);
 
   useEffect(() => {
     if (!precoProdutoId) {
@@ -1737,7 +1769,29 @@ export function ClienteDetalhe() {
                           <TableCell className="text-muted-foreground align-top">{formatDateOnly(v.data)}</TableCell>
                           <TableCell className="min-w-0 align-top whitespace-normal">
                             <div className="space-y-0.5">
-                              <span className="block font-medium">Venda #{v.id}</span>
+                              <span className="flex items-center gap-1">
+                                <span className="font-medium">Venda #{v.id}</span>
+                                <Button asChild variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground">
+                                  <Link
+                                    to={`/venda?venda=${v.id}&retorno=${encodeURIComponent(`/clientes/${id}`)}`}
+                                    title="Editar esta venda"
+                                    aria-label={`Editar venda ${v.id}`}
+                                    onClick={() => {
+                                      if (!id) return;
+                                      salvarConferencia("cliente", id, {
+                                        selectedIds: [...selectedVendaIds].map(String),
+                                        periodo,
+                                        dataInicio,
+                                        dataFim,
+                                        page: vendasPage,
+                                        scrollY: window.scrollY,
+                                      });
+                                    }}
+                                  >
+                                    <Pencil className="size-3.5" />
+                                  </Link>
+                                </Button>
+                              </span>
                               <span className="block text-xs text-muted-foreground">
                                 {itens.length} item(ns) nesta venda
                               </span>

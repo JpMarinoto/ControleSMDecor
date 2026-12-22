@@ -410,6 +410,19 @@ class PrecificacaoShopee(models.Model):
     def __str__(self):
         return f"{self.nome} ({self.usuario_id})"
 
+    def save(self, *args, **kwargs):
+        from .shopee_custos import limpar_cache_planilhas
+
+        if self.pk:
+            # antes de mudar: semanas já fechadas guardam o gasto que valia nelas
+            from .shopee_sync import congelar_todas_as_lojas
+
+            limpar_cache_planilhas()
+            congelar_todas_as_lojas()
+        super().save(*args, **kwargs)
+        # semana atual passa a usar os valores novos na hora
+        limpar_cache_planilhas()
+
 
 class ShopeeLoja(models.Model):
     """Loja Shopee na Open Platform — credenciais e tokens OAuth (apenas chefe).
@@ -442,6 +455,19 @@ class ShopeeLoja(models.Model):
     refresh_token = models.TextField(blank=True, default="")
     token_expires_at = models.DateTimeField(null=True, blank=True)
     conectado = models.BooleanField(default=False)
+    # Imposto sobre a venda (igual à precificação): receita × nf% × imposto%
+    nf_percent = models.DecimalField(
+        max_digits=6, decimal_places=2, default=0,
+        help_text="Percentual da venda que sai com nota fiscal.",
+    )
+    imposto_percent = models.DecimalField(
+        max_digits=6, decimal_places=2, default=0,
+        help_text="Alíquota de imposto sobre a parte com nota.",
+    )
+    precificacao_id = models.IntegerField(
+        null=True, blank=True,
+        help_text="Planilha de precificação usada para importar custos desta loja.",
+    )
     criado_em = models.DateTimeField(auto_now_add=True)
     atualizado_em = models.DateTimeField(auto_now=True)
 
@@ -850,3 +876,148 @@ class CategoriaProduto(models.Model):
 
     def __str__(self):
         return self.nome
+
+class ShopeePedido(models.Model):
+    """Pedido sincronizado da Shopee (v2.order + v2.payment.get_escrow_detail)."""
+
+    loja = models.ForeignKey(ShopeeLoja, on_delete=models.CASCADE, related_name="pedidos")
+    order_sn = models.CharField(max_length=64)
+    status = models.CharField(max_length=32, blank=True, default="")
+    criado_em_shopee = models.DateTimeField(null=True, blank=True, db_index=True)
+    atualizado_em_shopee = models.DateTimeField(null=True, blank=True)
+    pago_em = models.DateTimeField(null=True, blank=True)
+    enviar_ate = models.DateTimeField(
+        null=True, blank=True, db_index=True, help_text="ship_by_date — prazo da Shopee para despachar."
+    )
+    coletado_em = models.DateTimeField(
+        null=True, blank=True, help_text="pickup_done_time — quando o pedido foi levado/coletado."
+    )
+    comprador = models.CharField(max_length=200, blank=True, default="")
+    transportadora = models.CharField(max_length=200, blank=True, default="")
+    metodo_pagamento = models.CharField(max_length=100, blank=True, default="")
+    # Valores (R$)
+    total_pago_comprador = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    receita_produtos = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    comissao = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    taxa_servico = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    taxa_transacao = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    taxa_afiliados = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    repasse = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="escrow_amount — valor que a Shopee repassa ao vendedor.",
+    )
+    repasse_detalhe = models.JSONField(default=dict, blank=True)
+    itens = models.JSONField(default=list, blank=True)
+    # Gasto de cada item salvo quando a semana do pedido fecha: mudar a precificação depois
+    # não altera o lucro de semanas passadas. {"item:model": {"c": "123.45", "i": true}, "_imp": "0.07"}
+    custos_congelados = models.JSONField(default=dict, blank=True)
+    custos_congelados_ok = models.BooleanField(default=False, db_index=True)
+    sincronizado_em = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-criado_em_shopee", "-id"]
+        unique_together = [("loja", "order_sn")]
+        verbose_name = "Pedido Shopee"
+        verbose_name_plural = "Pedidos Shopee"
+
+    def __str__(self):
+        return f"{self.order_sn} ({self.status})"
+
+
+class ShopeeVinculoProduto(models.Model):
+    """Liga um anúncio/variação da Shopee a um Produto do sistema (para custo)."""
+
+    loja = models.ForeignKey(ShopeeLoja, on_delete=models.CASCADE, related_name="vinculos")
+    item_id = models.CharField(max_length=32)
+    model_id = models.CharField(max_length=32, blank=True, default="0")
+    item_nome = models.CharField(max_length=300, blank=True, default="")
+    model_nome = models.CharField(max_length=300, blank=True, default="")
+    sku = models.CharField(max_length=120, blank=True, default="")
+    produto = models.ForeignKey(
+        Produto,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="vinculos_shopee",
+    )
+    quantidade_por_venda = models.DecimalField(
+        max_digits=10,
+        decimal_places=3,
+        default=1,
+        help_text="Quantas unidades do produto saem por unidade vendida (kits).",
+    )
+    ORIGEM_MANUAL = "manual"
+    ORIGEM_PRECIFICACAO = "precificacao"
+    ORIGEM_COMPOSICAO = "composicao"
+    ORIGEM_CHOICES = [
+        (ORIGEM_MANUAL, "Manual"),
+        (ORIGEM_PRECIFICACAO, "Precificação"),
+        (ORIGEM_COMPOSICAO, "Materiais"),
+    ]
+    custo_origem = models.CharField(max_length=20, blank=True, default="", choices=ORIGEM_CHOICES)
+    custo_unitario = models.DecimalField(
+        max_digits=14, decimal_places=4, null=True, blank=True,
+        help_text="Custo por unidade vendida (manual ou importado da precificação).",
+    )
+    custo_referencia = models.CharField(max_length=250, blank=True, default="")
+    # Ligação com a precificação: o gasto é recalculado da planilha sempre que ela muda.
+    precificacao = models.ForeignKey(
+        "PrecificacaoShopee", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    precificacao_descricao = models.CharField(max_length=200, blank=True, default="")
+    precificacao_unidade = models.PositiveIntegerField(null=True, blank=True)
+    atualizado_em = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [("loja", "item_id", "model_id")]
+        ordering = ["item_nome", "model_nome"]
+        verbose_name = "Vínculo produto Shopee"
+        verbose_name_plural = "Vínculos produto Shopee"
+
+    def __str__(self):
+        return f"{self.item_nome} / {self.model_nome}"
+
+
+class ShopeeVinculoMaterial(models.Model):
+    """Material gasto por unidade vendida de uma variação (ex.: kit 200 → 200 ripados)."""
+
+    vinculo = models.ForeignKey(ShopeeVinculoProduto, on_delete=models.CASCADE, related_name="materiais")
+    material = models.ForeignKey(Produto, on_delete=models.CASCADE, related_name="usos_shopee")
+    quantidade = models.DecimalField(max_digits=12, decimal_places=3, default=1)
+    principal = models.BooleanField(
+        default=False,
+        help_text="Material principal do grupo (aplicado em lote por família/cor).",
+    )
+
+    class Meta:
+        ordering = ["-principal", "id"]
+        verbose_name = "Material da variação Shopee"
+        verbose_name_plural = "Materiais das variações Shopee"
+
+    def __str__(self):
+        return f"{self.quantidade} × {self.material_id}"
+
+
+class ShopeeAdsDia(models.Model):
+    """Gasto diário com Shopee Ads (v2.ads.get_all_cpc_ads_daily_performance)."""
+
+    loja = models.ForeignKey(ShopeeLoja, on_delete=models.CASCADE, related_name="ads_dias")
+    data = models.DateField()
+    gasto = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    impressoes = models.IntegerField(default=0)
+    cliques = models.IntegerField(default=0)
+    pedidos = models.IntegerField(default=0)
+    gmv = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    sincronizado_em = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [("loja", "data")]
+        ordering = ["-data"]
+        verbose_name = "Ads Shopee (dia)"
+        verbose_name_plural = "Ads Shopee (dias)"
+
+    def __str__(self):
+        return f"{self.loja_id} {self.data}: {self.gasto}"

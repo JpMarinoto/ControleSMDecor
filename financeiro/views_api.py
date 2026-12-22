@@ -4170,18 +4170,6 @@ def _requer_chefe_shopee(request):
     return None
 
 
-def _shopee_periodo_datas(periodo, data_inicio=None, data_fim=None):
-    from django.utils import timezone
-
-    hoje = timezone.localdate()
-    if periodo == "mes":
-        inicio = hoje.replace(day=1)
-        return inicio.isoformat(), hoje.isoformat()
-    if periodo == "intervalo" and data_inicio and data_fim:
-        return str(data_inicio)[:10], str(data_fim)[:10]
-    return hoje.isoformat(), hoje.isoformat()
-
-
 def _shopee_loja_payload(obj):
     return {
         "id": obj.id,
@@ -4194,6 +4182,9 @@ def _shopee_loja_payload(obj):
         "merchant_id": getattr(obj, "merchant_id", None) or "",
         "token_expires_at": obj.token_expires_at.isoformat() if getattr(obj, "token_expires_at", None) else None,
         "conectado": bool(obj.conectado),
+        "nf_percent": float(getattr(obj, "nf_percent", 0) or 0),
+        "imposto_percent": float(getattr(obj, "imposto_percent", 0) or 0),
+        "precificacao_id": getattr(obj, "precificacao_id", None),
         "criado_em": obj.criado_em.isoformat() if obj.criado_em else None,
         "atualizado_em": obj.atualizado_em.isoformat() if obj.atualizado_em else None,
     }
@@ -4576,37 +4567,546 @@ class ShopeeIntegracaoStatus(APIView):
         )
 
 
+def _shopee_parse_periodo(params):
+    """Converte periodo/data_inicio/data_fim (datas no fuso de Brasília)."""
+    from datetime import timedelta as _td
+    from .shopee_sync import hoje_br
+
+    periodo = (params.get("periodo") or "dia").strip().lower()
+    hoje = hoje_br()
+    if periodo == "mes":
+        return periodo, hoje.replace(day=1), hoje
+    if periodo == "mes_passado":
+        fim = hoje.replace(day=1) - _td(days=1)
+        return periodo, fim.replace(day=1), fim
+    if periodo == "7dias":
+        return periodo, hoje - _td(days=6), hoje
+    if periodo == "semana":
+        return periodo, hoje - _td(days=hoje.weekday()), hoje
+    if periodo == "semana_passada":
+        ini = hoje - _td(days=hoje.weekday() + 7)
+        return periodo, ini, ini + _td(days=6)
+    if periodo == "30dias":
+        return periodo, hoje - _td(days=29), hoje
+    if periodo == "intervalo":
+        try:
+            ini = date.fromisoformat(str(params.get("data_inicio") or "")[:10])
+            fim = date.fromisoformat(str(params.get("data_fim") or "")[:10])
+        except ValueError:
+            return "dia", hoje, hoje
+        if fim < ini:
+            ini, fim = fim, ini
+        return periodo, ini, fim
+    return "dia", hoje, hoje
+
+
+def _shopee_loja_da_request(request, pk=None):
+    """Loja pelo pk da URL, ?loja_id= ou a primeira autorizada."""
+    loja_id = pk or request.query_params.get("loja_id") or (
+        request.data.get("loja_id") if isinstance(getattr(request, "data", None), dict) else None
+    )
+    if loja_id:
+        return ShopeeLoja.objects.filter(pk=loja_id).first()
+    return ShopeeLoja.objects.filter(conectado=True).order_by("nome", "id").first()
+
+
 @method_decorator(csrf_exempt, name="dispatch")
 class ShopeeResumoLucro(APIView):
-    """Resumo de lucro da loja Shopee (placeholder até sincronizar pedidos reais)."""
+    """Resumo de lucro calculado a partir dos pedidos sincronizados da loja."""
 
     def get(self, request):
         err = _requer_chefe_shopee(request)
         if err:
             return err
-        periodo = (request.query_params.get("periodo") or "dia").strip().lower()
-        if periodo not in ("dia", "mes", "intervalo"):
-            periodo = "dia"
-        data_inicio, data_fim = _shopee_periodo_datas(
-            periodo,
-            request.query_params.get("data_inicio"),
-            request.query_params.get("data_fim"),
+        periodo, ini, fim = _shopee_parse_periodo(request.query_params)
+        base = {
+            "periodo": periodo,
+            "data_inicio": ini.isoformat(),
+            "data_fim": fim.isoformat(),
+        }
+        loja = _shopee_loja_da_request(request)
+        if loja is None:
+            return Response(
+                {
+                    **base,
+                    "receita_bruta": 0.0,
+                    "comissao_shopee": 0.0,
+                    "taxas_logistica": 0.0,
+                    "repasse": 0.0,
+                    "custo_produtos": 0.0,
+                    "lucro_liquido": 0.0,
+                    "pedidos": 0,
+                    "itens_vendidos": 0,
+                    "pedidos_sem_repasse": 0,
+                    "pedidos_sem_custo": 0,
+                    "pedidos_cancelados": 0,
+                    "por_dia": [],
+                    "ultima_sincronizacao": None,
+                    "fonte": "placeholder",
+                }
+            )
+        from .shopee_sync import resumo_lucro
+
+        return Response({**base, **resumo_lucro(loja, ini, fim), "loja_id": loja.id, "fonte": "api"})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeSincronizar(APIView):
+    """Importa pedidos + repasses da Shopee para o período (máx. 31 dias por chamada)."""
+
+    def post(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        body = request.data if isinstance(request.data, dict) else {}
+        periodo, ini, fim = _shopee_parse_periodo({**request.query_params.dict(), **body})
+        if (fim - ini).days > 31:
+            return Response(
+                {"error": "Sincronize no máximo 31 dias por vez."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        from .shopee_client import ShopeeApiError
+        from .shopee_sync import sincronizar_pedidos
+
+        try:
+            resultado = sincronizar_pedidos(loja, ini, fim)
+        except ShopeeApiError as e:
+            _api_log(request, "Sincronizar", "ShopeeLoja", f"Falha sync loja {loja.id}: {e}")
+            detalhe = (e.payload or {}).get("error") or ""
+            return Response(
+                {"error": f"Shopee: {e}", "code": detalhe},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        _api_log(
+            request,
+            "Sincronizar",
+            "ShopeeLoja",
+            f"Loja {loja.nome}: {ini.isoformat()} a {fim.isoformat()} — {resultado.get('pedidos_encontrados', 0)} pedidos",
         )
         return Response(
+            {**resultado, "data_inicio": ini.isoformat(), "data_fim": fim.isoformat(), "loja_id": loja.id}
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeePedidosList(APIView):
+    """Pedidos sincronizados da loja no período, com taxas, custo e lucro."""
+
+    def get(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        _periodo, ini, fim = _shopee_parse_periodo(request.query_params)
+        st = (request.query_params.get("status") or "").strip().upper()
+        from .shopee_sync import pedidos_periodo
+
+        return Response(pedidos_periodo(loja, ini, fim, st))
+
+
+def _shopee_lojas_alvo(request):
+    """?loja_id= → [loja]; sem parâmetro → todas as lojas."""
+    loja_id = request.query_params.get("loja_id") or (
+        request.data.get("loja_id") if isinstance(getattr(request, "data", None), dict) else None
+    )
+    if loja_id:
+        return list(ShopeeLoja.objects.filter(pk=loja_id))
+    return list(ShopeeLoja.objects.all())
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeVinculosList(APIView):
+    """Variações vendidas da loja, com custo (origem) e materiais por kit."""
+
+    def get(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .shopee_custos import qs_vinculos, vinculo_payload
+
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        lista = [vinculo_payload(v) for v in qs_vinculos([loja])]
+        if request.query_params.get("periodo"):
+            # Resultado no período: kits, valor que voltou para a carteira e lucro
+            from .shopee_sync import resultado_variacoes
+
+            _p, ini, fim = _shopee_parse_periodo(request.query_params)
+            res = resultado_variacoes(loja, ini, fim)
+            for item in lista:
+                r = res.get((item["item_id"], item["model_id"] or "0"))
+                item["resultado"] = (
+                    {
+                        "kits": r["kits"],
+                        "pedidos": r["pedidos"],
+                        "receita": float(r["receita"]),
+                        "repasse": float(r["repasse"]),
+                        "imposto": float(r["imposto"]),
+                        "gasto_total": float(r["gasto_total"]) if r["gasto_total"] is not None else None,
+                        "lucro": float(r["lucro"]) if r["lucro"] is not None else None,
+                        "estimado": r["estimado"],
+                        "kits_salvos": r["kits_salvos"],
+                    }
+                    if r
+                    else None
+                )
+        return Response(lista)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeVinculoDetail(APIView):
+    """Edita custo (manual / precificação / materiais), materiais por kit e produto ligado."""
+
+    def patch(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .models import ShopeeVinculoMaterial, ShopeeVinculoProduto
+        from .shopee_custos import qs_vinculos, vinculo_payload
+
+        v = ShopeeVinculoProduto.objects.filter(pk=pk).first()
+        if v is None:
+            return Response({"error": "Variação não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        body = request.data if isinstance(request.data, dict) else {}
+        from .shopee_sync import congelar_semanas_fechadas
+
+        congelar_semanas_fechadas(v.loja)  # o gasto novo só vale da semana atual em diante
+
+        if "produto_id" in body:
+            pid = body.get("produto_id")
+            if pid in (None, "", 0, "0"):
+                v.produto = None
+            else:
+                prod = Produto.objects.filter(pk=pid).first()
+                if prod is None:
+                    return Response({"error": "Produto não encontrado."}, status=status.HTTP_400_BAD_REQUEST)
+                v.produto = prod
+        if "quantidade_por_venda" in body:
+            q = _parse_money_br(body.get("quantidade_por_venda"), Decimal("1"))
+            if q <= 0:
+                return Response({"error": "Quantidade deve ser maior que zero."}, status=status.HTTP_400_BAD_REQUEST)
+            v.quantidade_por_venda = q
+
+        if "materiais" in body:
+            linhas = body.get("materiais") or []
+            if not isinstance(linhas, list):
+                return Response({"error": "materiais deve ser uma lista."}, status=status.HTTP_400_BAD_REQUEST)
+            novas = []
+            for ln in linhas:
+                if not isinstance(ln, dict):
+                    continue
+                mat = Produto.objects.filter(pk=ln.get("material_id")).first()
+                if mat is None:
+                    return Response({"error": "Material não encontrado."}, status=status.HTTP_400_BAD_REQUEST)
+                q = _parse_money_br(ln.get("quantidade"), Decimal("0"))
+                if q <= 0:
+                    return Response(
+                        {"error": f"Quantidade de {mat.nome} deve ser maior que zero."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                novas.append(ShopeeVinculoMaterial(vinculo=v, material=mat, quantidade=q, principal=bool(ln.get("principal"))))
+            ShopeeVinculoMaterial.objects.filter(vinculo=v).delete()
+            ShopeeVinculoMaterial.objects.bulk_create(novas)
+
+        if "custo_origem" in body:
+            origem = str(body.get("custo_origem") or "").strip()
+            validas = {c for c, _ in ShopeeVinculoProduto.ORIGEM_CHOICES} | {""}
+            if origem not in validas:
+                return Response({"error": "Origem de custo inválida."}, status=status.HTTP_400_BAD_REQUEST)
+            v.custo_origem = origem
+            if origem == ShopeeVinculoProduto.ORIGEM_MANUAL:
+                v.custo_referencia = "Manual"
+            elif origem == ShopeeVinculoProduto.ORIGEM_COMPOSICAO:
+                v.custo_referencia = "Materiais do kit"
+            elif origem == "":
+                v.custo_unitario = None
+                v.custo_referencia = ""
+        if isinstance(body.get("precificacao_linha"), dict):
+            # Custo vindo de uma linha escolhida da planilha de precificação
+            from .shopee_custos import aplicar_linha_precificacao
+
+            pl = body["precificacao_linha"]
+            plan = PrecificacaoShopee.objects.filter(pk=pl.get("precificacao_id")).first()
+            if plan is None:
+                return Response({"error": "Planilha não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+            try:
+                aplicar_linha_precificacao(v, plan, int(pl.get("indice")))
+            except (TypeError, ValueError) as e:
+                return Response({"error": str(e) or "Linha inválida."}, status=status.HTTP_400_BAD_REQUEST)
+            body = {k: x for k, x in body.items() if k not in ("custo_unitario", "custo_origem")}
+        if "custo_unitario" in body:
+            raw = body.get("custo_unitario")
+            if raw in (None, ""):
+                v.custo_unitario = None
+            else:
+                c = _parse_money_br(raw, Decimal("-1"))
+                if c < 0:
+                    return Response({"error": "Custo inválido."}, status=status.HTTP_400_BAD_REQUEST)
+                v.custo_unitario = c
+                if "custo_origem" not in body:
+                    v.custo_origem = ShopeeVinculoProduto.ORIGEM_MANUAL
+                    v.custo_referencia = "Manual"
+        v.save()
+        _api_log(request, "Editar", "ShopeeVinculoProduto", f"Custo/materiais: {v.item_nome} / {v.model_nome}")
+        v = qs_vinculos([v.loja]).get(pk=v.pk)
+        return Response(vinculo_payload(v))
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeePrecificacoesList(APIView):
+    """Planilhas de precificação disponíveis para importar custos (todas, para o chefe)."""
+
+    def get(self, request):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        out = []
+        for p in PrecificacaoShopee.objects.select_related("usuario").order_by("-atualizado_em"):
+            out.append(
+                {
+                    "id": p.id,
+                    "nome": p.nome,
+                    "mes_referencia": p.mes_referencia,
+                    "linhas": len(p.linhas or []),
+                    "usuario": p.usuario.get_username() if p.usuario_id else "",
+                    "nf_percent": p.nf_percent,
+                    "imposto_percent": p.imposto_percent,
+                    "atualizado_em": p.atualizado_em.isoformat() if p.atualizado_em else None,
+                }
+            )
+        return Response(out)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeePrecificacaoLinhas(APIView):
+    """Linhas de uma planilha com o custo do kit; ?vinculo_id= devolve também a linha sugerida."""
+
+    def get(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .models import ShopeeVinculoProduto
+        from .shopee_custos import linhas_precificacao
+
+        plan = PrecificacaoShopee.objects.filter(pk=pk).first()
+        if plan is None:
+            return Response({"error": "Planilha não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        v = ShopeeVinculoProduto.objects.filter(pk=request.query_params.get("vinculo_id") or 0).first()
+        return Response({"id": plan.id, "nome": plan.nome, **linhas_precificacao(plan, v)})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeExtratoTaxas(APIView):
+    """Todas as taxas da Shopee descontadas no período, uma a uma, até o valor que volta."""
+
+    def get(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .shopee_sync import extrato_periodo
+
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        _p, ini, fim = _shopee_parse_periodo(request.query_params)
+        return Response({**extrato_periodo(loja, ini, fim), "data_inicio": ini.isoformat(), "data_fim": fim.isoformat()})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeConferenciaPrecificacao(APIView):
+    """Precificação × repasse real da Shopee no período (?periodo=…&precificacao_id=)."""
+
+    def get(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .shopee_custos import conferencia_precificacao
+        from .shopee_sync import STATUS_IGNORADOS_LUCRO, _qs_periodo
+
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        plan = PrecificacaoShopee.objects.filter(
+            pk=request.query_params.get("precificacao_id") or loja.precificacao_id or 0
+        ).first()
+        if plan is None:
+            return Response({"error": "Escolha a planilha de precificação."}, status=status.HTTP_400_BAD_REQUEST)
+        _p, ini, fim = _shopee_parse_periodo(request.query_params)
+        pedidos = _qs_periodo(loja, ini, fim).exclude(status__in=STATUS_IGNORADOS_LUCRO)
+        return Response({**conferencia_precificacao(loja, plan, pedidos), "data_inicio": ini.isoformat(), "data_fim": fim.isoformat()})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeCustosImportar(APIView):
+    """GET: prévia dos custos da planilha por variação. POST: aplica."""
+
+    def _base(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return None, None, err
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return None, None, Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        src = request.query_params if request.method == "GET" else (request.data if isinstance(request.data, dict) else {})
+        pid = src.get("precificacao_id") or loja.precificacao_id
+        prec = PrecificacaoShopee.objects.filter(pk=pid).first() if pid else None
+        if prec is None:
+            return None, None, Response({"error": "Escolha a planilha de precificação."}, status=status.HTTP_400_BAD_REQUEST)
+        return loja, prec, None
+
+    def get(self, request, pk):
+        loja, prec, err = self._base(request, pk)
+        if err:
+            return err
+        from .shopee_custos import previa_importacao
+
+        return Response(
             {
-                "periodo": periodo,
-                "data_inicio": data_inicio,
-                "data_fim": data_fim,
-                "receita_bruta": 0.0,
-                "comissao_shopee": 0.0,
-                "taxas_logistica": 0.0,
-                "custo_produtos": 0.0,
-                "lucro_liquido": 0.0,
-                "pedidos": 0,
-                "itens_vendidos": 0,
-                "fonte": "placeholder",
+                "precificacao": {"id": prec.id, "nome": prec.nome, "nf_percent": prec.nf_percent, "imposto_percent": prec.imposto_percent},
+                "linhas": previa_importacao(loja, prec),
             }
         )
+
+    def post(self, request, pk):
+        loja, prec, err = self._base(request, pk)
+        if err:
+            return err
+        from .shopee_custos import importar_precificacao
+
+        body = request.data if isinstance(request.data, dict) else {}
+        ids = body.get("ids")
+        ids = [int(i) for i in ids if str(i).isdigit()] if isinstance(ids, list) else None
+        res = importar_precificacao(loja, prec, somente_sem_custo=bool(body.get("somente_sem_custo")), ids=ids)
+        _api_log(request, "Importar", "ShopeeVinculoProduto", f"Custos da precificação '{prec.nome}' → loja {loja.nome}: {res['atualizados']}")
+        return Response({**res, "loja": _shopee_loja_payload(loja)})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeCustosRefazer(APIView):
+    """Refaz o lucro de um período fechado com os gastos de hoje (apaga o gasto salvo)."""
+
+    def post(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        from .shopee_sync import reabrir_custos
+
+        body = request.data if isinstance(request.data, dict) else {}
+        _p, ini, fim = _shopee_parse_periodo(body)
+        n = reabrir_custos(loja, ini, fim)
+        _api_log(request, "Editar", "ShopeePedido", f"Gastos refeitos {ini}–{fim} loja {loja.nome}: {n} pedidos")
+        return Response({"pedidos": n, "data_inicio": ini.isoformat(), "data_fim": fim.isoformat()})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeLojaImposto(APIView):
+    """Imposto da loja: receita × nf% × imposto%."""
+
+    def patch(self, request, pk):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        loja = ShopeeLoja.objects.filter(pk=pk).first()
+        if loja is None:
+            return Response({"error": "Loja não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        body = request.data if isinstance(request.data, dict) else {}
+        from .shopee_sync import congelar_semanas_fechadas
+
+        congelar_semanas_fechadas(loja)
+        for campo in ("nf_percent", "imposto_percent"):
+            if campo in body:
+                val = _parse_money_br(body.get(campo), Decimal("-1"))
+                if val < 0 or val > 100:
+                    return Response({"error": "Percentual deve estar entre 0 e 100."}, status=status.HTTP_400_BAD_REQUEST)
+                setattr(loja, campo, val)
+        loja.save(update_fields=["nf_percent", "imposto_percent", "atualizado_em"])
+        _api_log(request, "Editar", "ShopeeLoja", f"Imposto loja {loja.nome}: NF {loja.nf_percent}% × {loja.imposto_percent}%")
+        return Response(_shopee_loja_payload(loja))
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeMateriaisGrupos(APIView):
+    """GET: grupos família+cor com material atual e sugestão. POST: aplica material ao grupo."""
+
+    def get(self, request):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .shopee_custos import grupos_materiais
+
+        return Response(grupos_materiais(_shopee_lojas_alvo(request)))
+
+    def post(self, request):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .shopee_custos import aplicar_material_grupo
+
+        body = request.data if isinstance(request.data, dict) else {}
+        grupo = str(body.get("grupo") or "").strip()
+        mat = Produto.objects.filter(pk=body.get("material_id")).first()
+        if not grupo or mat is None:
+            return Response({"error": "Informe o grupo e o material."}, status=status.HTTP_400_BAD_REQUEST)
+        n = aplicar_material_grupo(_shopee_lojas_alvo(request), grupo, mat)
+        _api_log(request, "Editar", "ShopeeVinculoMaterial", f"Grupo {grupo} → {mat.nome} ({n} variações)")
+        return Response({"atualizadas": n})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeMateriaisConsumo(APIView):
+    """Material que saiu no período (padrão: semana atual, seg–dom)."""
+
+    def get(self, request):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .shopee_sync import hoje_br, materiais_dia_envio, materiais_periodo, semana_br
+
+        if request.query_params.get("dia") is not None:
+            # Pedidos pagos e confirmados que saem neste dia
+            try:
+                dia = date.fromisoformat(str(request.query_params.get("dia"))[:10])
+            except ValueError:
+                dia = hoje_br()
+            lojas = _shopee_lojas_alvo(request)
+            return Response({**materiais_dia_envio(lojas, dia), "lojas": [l.id for l in lojas]})
+
+        try:
+            ini = date.fromisoformat(str(request.query_params.get("data_inicio") or "")[:10])
+            fim = date.fromisoformat(str(request.query_params.get("data_fim") or "")[:10])
+        except ValueError:
+            ini, fim = semana_br(hoje_br())
+        if fim < ini:
+            ini, fim = fim, ini
+        lojas = _shopee_lojas_alvo(request)
+        out = materiais_periodo(lojas, ini, fim)
+        return Response({**out, "data_inicio": ini.isoformat(), "data_fim": fim.isoformat(), "lojas": [l.id for l in lojas]})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ShopeeResumoLojas(APIView):
+    """Lucro real (com Ads e imposto) de cada loja no período."""
+
+    def get(self, request):
+        err = _requer_chefe_shopee(request)
+        if err:
+            return err
+        from .shopee_sync import resumo_lucro
+
+        periodo, ini, fim = _shopee_parse_periodo(request.query_params)
+        out = []
+        for loja in ShopeeLoja.objects.all().order_by("nome", "id"):
+            out.append({"loja_id": loja.id, "nome": loja.nome, "conectado": loja.conectado, **resumo_lucro(loja, ini, fim)})
+        return Response({"periodo": periodo, "data_inicio": ini.isoformat(), "data_fim": fim.isoformat(), "lojas": out})
 
 
 def _data_ordem_iso(ordem: OrdemCompra):

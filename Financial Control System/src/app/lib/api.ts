@@ -1,3 +1,19 @@
+import type {
+  ShopeeConferencia,
+  ShopeeExtratoPeriodo,
+  ShopeeConsumo,
+  ShopeeGrupoMaterial,
+  ShopeeLoja,
+  ShopeePedido,
+  ShopeePeriodoLucro,
+  ShopeePrecificacaoOpcao,
+  ShopeePreviaCusto,
+  ShopeeResumoLoja,
+  ShopeeResumoLucro,
+  ShopeeSyncResultado,
+  ShopeeVinculo,
+} from "./shopeeApi";
+
 // Autenticação por Token: o login devolve um token; guardamos em sessionStorage
 // (some com o fechamento do navegador). Em homologação (Vite base /homolog/) a API fica em /homolog/api/.
 function resolveApiBase(): string {
@@ -1658,28 +1674,220 @@ export const api = {
   },
 
   getShopeeResumoLucro: async (
-    periodo: "dia" | "mes" | "intervalo" = "dia",
-    params?: { data_inicio?: string; data_fim?: string }
-  ) => {
+    periodo: ShopeePeriodoLucro = "dia",
+    params?: { data_inicio?: string; data_fim?: string; loja_id?: number | null }
+  ): Promise<ShopeeResumoLucro> => {
     const qs = new URLSearchParams({ periodo });
     if (params?.data_inicio) qs.set("data_inicio", params.data_inicio);
     if (params?.data_fim) qs.set("data_fim", params.data_fim);
+    if (params?.loja_id) qs.set("loja_id", String(params.loja_id));
     const response = await fetch(`${API_BASE_URL}/shopee/resumo-lucro/?${qs}`, {
       headers: authHeaders(),
     });
+    return readJsonOrThrow(response) as Promise<ShopeeResumoLucro>;
+  },
+
+  sincronizarShopee: async (
+    lojaId: number,
+    dataInicio: string,
+    dataFim: string
+  ): Promise<ShopeeSyncResultado> => {
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/sincronizar/`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ periodo: "intervalo", data_inicio: dataInicio, data_fim: dataFim }),
+    });
+    return readJsonOrThrow(response) as Promise<ShopeeSyncResultado>;
+  },
+
+  getShopeePedidos: async (
+    lojaId: number,
+    periodo: ShopeePeriodoLucro,
+    params?: { data_inicio?: string; data_fim?: string; status?: string }
+  ): Promise<ShopeePedido[]> => {
+    const qs = new URLSearchParams({ periodo });
+    if (params?.data_inicio) qs.set("data_inicio", params.data_inicio);
+    if (params?.data_fim) qs.set("data_fim", params.data_fim);
+    if (params?.status) qs.set("status", params.status);
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/pedidos/?${qs}`, {
+      headers: authHeaders(),
+    });
+    const data = await readJsonOrThrow(response);
+    return Array.isArray(data) ? (data as ShopeePedido[]) : [];
+  },
+
+  getShopeeVinculos: async (
+    lojaId: number,
+    periodo?: { periodo: ShopeePeriodoLucro; data_inicio?: string; data_fim?: string }
+  ): Promise<ShopeeVinculo[]> => {
+    const qs = new URLSearchParams();
+    if (periodo) {
+      qs.set("periodo", periodo.periodo);
+      if (periodo.data_inicio) qs.set("data_inicio", periodo.data_inicio);
+      if (periodo.data_fim) qs.set("data_fim", periodo.data_fim);
+    }
+    const sufixo = qs.toString() ? `?${qs}` : "";
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/vinculos/${sufixo}`, {
+      headers: authHeaders(),
+    });
+    const data = await readJsonOrThrow(response);
+    return Array.isArray(data) ? (data as ShopeeVinculo[]) : [];
+  },
+
+  refazerCustosShopee: async (
+    lojaId: number,
+    params: { periodo: ShopeePeriodoLucro; data_inicio?: string; data_fim?: string }
+  ): Promise<{ pedidos: number; data_inicio: string; data_fim: string }> => {
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/custos/refazer/`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    return readJsonOrThrow(response) as Promise<{ pedidos: number; data_inicio: string; data_fim: string }>;
+  },
+
+  getShopeeExtratoTaxas: async (
+    lojaId: number,
+    params: { periodo: ShopeePeriodoLucro; data_inicio?: string; data_fim?: string }
+  ): Promise<ShopeeExtratoPeriodo> => {
+    const qs = new URLSearchParams({ periodo: params.periodo });
+    if (params.data_inicio) qs.set("data_inicio", params.data_inicio);
+    if (params.data_fim) qs.set("data_fim", params.data_fim);
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/taxas/?${qs}`, { headers: authHeaders() });
+    return readJsonOrThrow(response) as Promise<ShopeeExtratoPeriodo>;
+  },
+
+  getShopeeConferencia: async (
+    lojaId: number,
+    params: { periodo: ShopeePeriodoLucro; data_inicio?: string; data_fim?: string; precificacao_id?: number | null }
+  ): Promise<ShopeeConferencia> => {
+    const qs = new URLSearchParams({ periodo: params.periodo });
+    if (params.data_inicio) qs.set("data_inicio", params.data_inicio);
+    if (params.data_fim) qs.set("data_fim", params.data_fim);
+    if (params.precificacao_id) qs.set("precificacao_id", String(params.precificacao_id));
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/conferencia/?${qs}`, { headers: authHeaders() });
+    return readJsonOrThrow(response) as Promise<ShopeeConferencia>;
+  },
+
+  getShopeePrecificacaoLinhas: async (
+    precificacaoId: number,
+    vinculoId?: number
+  ): Promise<{
+    id: number;
+    nome: string;
+    linhas: { indice: number; descricao: string; unidade: number; custo: number; pecas: number; insumos: number; imposto: number; venda: number }[];
+    sugerida: { indice: number; exata: boolean } | null;
+  }> => {
+    const qs = vinculoId ? `?vinculo_id=${vinculoId}` : "";
+    const response = await fetch(`${API_BASE_URL}/shopee/precificacoes/${precificacaoId}/linhas/${qs}`, {
+      headers: authHeaders(),
+    });
+    return readJsonOrThrow(response);
+  },
+
+  updateShopeeVinculo: async (
+    id: number,
+    body: {
+      produto_id?: number | null;
+      quantidade_por_venda?: number;
+      custo_origem?: string;
+      custo_unitario?: number | null;
+      materiais?: { material_id: number; quantidade: number; principal?: boolean }[];
+      precificacao_linha?: { precificacao_id: number; indice: number };
+    }
+  ): Promise<ShopeeVinculo> => {
+    const response = await fetch(`${API_BASE_URL}/shopee/vinculos/${id}/`, {
+      method: "PATCH",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response) as Promise<ShopeeVinculo>;
+  },
+
+  getShopeePrecificacoes: async (): Promise<ShopeePrecificacaoOpcao[]> => {
+    const response = await fetch(`${API_BASE_URL}/shopee/precificacoes/`, { headers: authHeaders() });
+    const data = await readJsonOrThrow(response);
+    return Array.isArray(data) ? (data as ShopeePrecificacaoOpcao[]) : [];
+  },
+
+  previaCustosShopee: async (lojaId: number, precificacaoId: number) => {
+    const response = await fetch(
+      `${API_BASE_URL}/shopee/lojas/${lojaId}/custos/importar/?precificacao_id=${precificacaoId}`,
+      { headers: authHeaders() }
+    );
     return readJsonOrThrow(response) as Promise<{
-      periodo: string;
-      data_inicio: string;
-      data_fim: string;
-      receita_bruta: number;
-      comissao_shopee: number;
-      taxas_logistica: number;
-      custo_produtos: number;
-      lucro_liquido: number;
-      pedidos: number;
-      itens_vendidos: number;
-      fonte: "api" | "placeholder";
+      precificacao: { id: number; nome: string; nf_percent: string; imposto_percent: string };
+      linhas: ShopeePreviaCusto[];
     }>;
+  },
+
+  importarCustosShopee: async (
+    lojaId: number,
+    body: { precificacao_id: number; somente_sem_custo?: boolean; ids?: number[] }
+  ) => {
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/custos/importar/`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response) as Promise<{
+      atualizados: number;
+      sem_linha: number;
+      estimados: number;
+      loja: ShopeeLoja;
+    }>;
+  },
+
+  updateShopeeImposto: async (lojaId: number, body: { nf_percent: number; imposto_percent: number }) => {
+    const response = await fetch(`${API_BASE_URL}/shopee/lojas/${lojaId}/imposto/`, {
+      method: "PATCH",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response) as Promise<ShopeeLoja>;
+  },
+
+  getShopeeGruposMateriais: async (lojaId?: number | null): Promise<ShopeeGrupoMaterial[]> => {
+    const qs = lojaId ? `?loja_id=${lojaId}` : "";
+    const response = await fetch(`${API_BASE_URL}/shopee/materiais/grupos/${qs}`, { headers: authHeaders() });
+    const data = await readJsonOrThrow(response);
+    return Array.isArray(data) ? (data as ShopeeGrupoMaterial[]) : [];
+  },
+
+  aplicarMaterialGrupoShopee: async (body: { grupo: string; material_id: number; loja_id?: number | null }) => {
+    const response = await fetch(`${API_BASE_URL}/shopee/materiais/grupos/`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return readJsonOrThrow(response) as Promise<{ atualizadas: number }>;
+  },
+
+  getShopeeConsumoMateriais: async (params: {
+    data_inicio?: string;
+    data_fim?: string;
+    /** Dia de envio (pedidos pagos que saem neste dia). */
+    dia?: string;
+    loja_id?: number | null;
+  }): Promise<ShopeeConsumo> => {
+    const qs = new URLSearchParams();
+    if (params.dia) qs.set("dia", params.dia);
+    if (params.data_inicio) qs.set("data_inicio", params.data_inicio);
+    if (params.data_fim) qs.set("data_fim", params.data_fim);
+    if (params.loja_id) qs.set("loja_id", String(params.loja_id));
+    const response = await fetch(`${API_BASE_URL}/shopee/materiais/consumo/?${qs}`, { headers: authHeaders() });
+    return readJsonOrThrow(response) as Promise<ShopeeConsumo>;
+  },
+
+  getShopeeResumoLojas: async (
+    periodo: ShopeePeriodoLucro,
+    params?: { data_inicio?: string; data_fim?: string }
+  ): Promise<{ lojas: ShopeeResumoLoja[]; data_inicio: string; data_fim: string }> => {
+    const qs = new URLSearchParams({ periodo });
+    if (params?.data_inicio) qs.set("data_inicio", params.data_inicio);
+    if (params?.data_fim) qs.set("data_fim", params.data_fim);
+    const response = await fetch(`${API_BASE_URL}/shopee/resumo-lojas/?${qs}`, { headers: authHeaders() });
+    return readJsonOrThrow(response) as Promise<{ lojas: ShopeeResumoLoja[]; data_inicio: string; data_fim: string }>;
   },
 
   getTerceirizacaoControle: async (
