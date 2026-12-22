@@ -116,7 +116,7 @@ export function SearchableSelect({
           aria-expanded={open}
           id={triggerId}
           disabled={disabled || options.length === 0}
-          className="w-full justify-between font-normal"
+          className="w-full min-w-0 justify-between font-normal"
         >
           <span className="truncate text-left">{selected?.label ?? placeholder}</span>
           <ChevronsUpDown className="size-4 shrink-0 opacity-60" />

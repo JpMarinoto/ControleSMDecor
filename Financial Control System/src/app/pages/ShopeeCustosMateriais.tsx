@@ -991,18 +991,40 @@ function EditarCustoDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onFechar()}>
-      <DialogContent className="sm:max-w-2xl max-h-[90vh] overflow-y-auto overflow-x-hidden">
-        <DialogHeader>
-          <DialogTitle className="pr-6">{vinculo.model_nome || vinculo.item_nome}</DialogTitle>
-          <DialogDescription className="truncate">
+      <DialogContent className="flex max-h-[90vh] w-[calc(100%-1.5rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
+        <DialogHeader className="shrink-0 border-b px-5 py-4 pr-12 text-left">
+          <DialogTitle>{vinculo.model_nome || vinculo.item_nome}</DialogTitle>
+          <DialogDescription className="break-words">
             {vinculo.item_nome}
             {vinculo.sku ? ` · ${vinculo.sku}` : ""}
           </DialogDescription>
         </DialogHeader>
 
-        {origem === "precificacao" ? (
-          <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-[220px_minmax(0,1fr)]">
+        <div className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1">
+            {(
+              [
+                ["precificacao", "Precificação", planilhas.length === 0],
+                ["manual", "Digitar valor", false],
+                ["composicao", "Materiais", false],
+              ] as [string, string, boolean][]
+            ).map(([id, rot, off]) => (
+              <button
+                key={id}
+                type="button"
+                disabled={off}
+                onClick={() => setOrigem(id)}
+                className={`rounded-md px-2 py-1.5 text-sm ${
+                  origem === id ? "bg-background font-medium shadow-sm" : "text-muted-foreground hover:text-foreground"
+                } disabled:opacity-40`}
+              >
+                {rot}
+              </button>
+            ))}
+          </div>
+
+          {origem === "precificacao" && (
+            <div className="space-y-4">
               <div className="space-y-1.5">
                 <Label className="text-xs font-semibold">1. Precificação</Label>
                 <Select
@@ -1013,7 +1035,7 @@ function EditarCustoDialog({
                     setPlanilhaId(v);
                   }}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger className="w-full min-w-0">
                     <SelectValue placeholder="Escolher…" />
                   </SelectTrigger>
                   <SelectContent>
@@ -1026,7 +1048,7 @@ function EditarCustoDialog({
                   </SelectContent>
                 </Select>
               </div>
-              <div className="space-y-1.5 min-w-0">
+              <div className="min-w-0 space-y-1.5">
                 <Label className="text-xs font-semibold">2. Item da precificação</Label>
                 <SearchableSelect
                   value={linhaEscolhida}
@@ -1034,7 +1056,7 @@ function EditarCustoDialog({
                   options={opcoesLinhas}
                   placeholder={!planilhaId ? "Escolha a precificação" : linhasPlan.length ? "Escolher item…" : "A carregar…"}
                   searchPlaceholder="Pesquisar (ex.: 40x11 50)…"
-                  listClassName="w-[460px]"
+                  listClassName="w-[var(--radix-popover-trigger-width)] p-0"
                 />
                 {sugestaoExata != null && linhaSel && (
                   <p className={`text-xs ${sugestaoExata ? "text-muted-foreground" : "text-amber-600"}`}>
@@ -1044,155 +1066,128 @@ function EditarCustoDialog({
                   </p>
                 )}
               </div>
-            </div>
 
-            {linhaSel ? (
-              <div className="rounded-xl border bg-muted/30 px-4 py-3">
-                <p className="text-xs text-muted-foreground mb-2">
-                  {linhaSel.descricao} × {linhaSel.unidade}
-                  {linhaSel.venda > 0 ? ` · vendido a ${formatCurrencyBrl(linhaSel.venda)} na planilha` : ""}
-                </p>
-                <div className="space-y-1 text-sm">
-                  {(
-                    [
-                      ["Peças", linhaSel.pecas],
-                      ["Insumos (embalagem, etiqueta, fita…)", linhaSel.insumos],
-                      ["Imposto (da precificação)", linhaSel.imposto],
-                    ] as [string, number][]
-                  ).map(([n, v]) => (
-                    <div key={n} className="flex justify-between">
-                      <span className="text-muted-foreground">{n}</span>
-                      <span className="tabular-nums">{formatCurrencyBrl(v)}</span>
+              {linhaSel ? (
+                <div className="rounded-xl border bg-muted/30 px-4 py-3">
+                  <p className="mb-3 text-sm font-medium">
+                    {linhaSel.descricao} × {linhaSel.unidade}
+                  </p>
+                  {linhaSel.venda > 0 && (
+                    <p className="mb-3 text-xs text-muted-foreground">
+                      Vendido a {formatCurrencyBrl(linhaSel.venda)} na planilha
+                    </p>
+                  )}
+                  <div className="space-y-2 text-sm">
+                    {(
+                      [
+                        ["Peças", linhaSel.pecas],
+                        ["Insumos (embalagem, etiqueta, fita…)", linhaSel.insumos],
+                        ["Imposto da precificação", linhaSel.imposto],
+                      ] as [string, number][]
+                    ).map(([n, v]) => (
+                      <div key={n} className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-3">
+                        <span className="text-muted-foreground">{n}</span>
+                        <span className="tabular-nums">{formatCurrencyBrl(v)}</span>
+                      </div>
+                    ))}
+                    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-3 border-t pt-2">
+                      <span className="font-semibold">Gasto total do kit</span>
+                      <span className="text-lg font-semibold tabular-nums">{formatCurrencyBrl(linhaSel.custo)}</span>
                     </div>
-                  ))}
-                  <div className="flex items-baseline justify-between border-t pt-2 mt-1">
-                    <span className="font-semibold">Gasto total do kit</span>
-                    <span className="text-xl font-semibold tabular-nums">{formatCurrencyBrl(linhaSel.custo)}</span>
                   </div>
+                  <p className="mt-3 text-xs text-muted-foreground">
+                    O gasto fica ligado a este item. Se a precificação mudar, o valor acompanha. O imposto já está incluso.
+                  </p>
                 </div>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Fica ligado a este item: se você mudar a precificação, o gasto muda sozinho. O imposto já está
-                  incluso — não é descontado de novo.
+              ) : (
+                <p className="text-sm text-muted-foreground">Escolha a precificação e o item para ver o gasto.</p>
+              )}
+
+              {vinculo.precificacao_ligada && (
+                <p className={`text-xs ${vinculo.precificacao_ligada.encontrada ? "text-muted-foreground" : "text-amber-600"}`}>
+                  Ligado hoje a: {vinculo.precificacao_ligada.nome} · {vinculo.precificacao_ligada.descricao} ×{" "}
+                  {vinculo.precificacao_ligada.unidade}
+                  {!vinculo.precificacao_ligada.encontrada && " — esse item não existe mais na planilha; escolha outro."}
                 </p>
-              </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">Escolha a precificação e o item para ver o gasto total.</p>
-            )}
-
-            {vinculo.precificacao_ligada && (
-              <p className={`text-xs ${vinculo.precificacao_ligada.encontrada ? "text-muted-foreground" : "text-amber-600"}`}>
-                Ligado hoje a: {vinculo.precificacao_ligada.nome} · {vinculo.precificacao_ligada.descricao} ×{" "}
-                {vinculo.precificacao_ligada.unidade}
-                {!vinculo.precificacao_ligada.encontrada && " — esse item não existe mais na planilha; escolha outro."}
-              </p>
-            )}
-            <button
-              type="button"
-              className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
-              onClick={() => setOrigem("manual")}
-            >
-              Não está na precificação? Digitar o gasto à mão
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-3">
-            <div className="inline-flex rounded-lg bg-muted p-1">
-              {(
-                [
-                  ["precificacao", "Precificação", planilhas.length === 0],
-                  ["manual", "Digitar", false],
-                  ["composicao", "Materiais", false],
-                ] as [string, string, boolean][]
-              ).map(([id, rot, off]) => (
-                <button
-                  key={id}
-                  type="button"
-                  disabled={off}
-                  onClick={() => setOrigem(id)}
-                  className={`rounded-md px-3 py-1.5 text-sm ${
-                    origem === id ? "bg-background font-medium shadow-sm" : "text-muted-foreground hover:text-foreground"
-                  } disabled:opacity-40`}
-                >
-                  {rot}
-                </button>
-              ))}
+              )}
             </div>
-            {origem === "manual" && (
-              <div className="space-y-1">
-                <Label htmlFor="custo-manual">Gasto total do kit (R$)</Label>
-                <Input
-                  id="custo-manual"
-                  inputMode="decimal"
-                  value={manual}
-                  onChange={(e) => setManual(e.target.value)}
-                  placeholder="0,00"
-                  className="max-w-[180px]"
-                />
-                <p className="text-xs text-muted-foreground">Valor digitado à mão: o imposto da loja é descontado à parte.</p>
-              </div>
-            )}
-          </div>
-        )}
-
-        {origem === "composicao" && (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <p className="text-sm font-medium">Material gasto por kit</p>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setLinhas((l) => [...l, { material_id: "", quantidade: "1", principal: false }])}
-            >
-              <Plus className="size-4 mr-1" />
-              Material
-            </Button>
-          </div>
-          {linhas.length === 0 && (
-            <p className="text-xs text-muted-foreground">
-              Sem materiais. Ex.: kit com 200 placas → 200 × Ripado; some embalagem e dupla face se quiser o custo completo.
-            </p>
           )}
-          {linhas.map((l, i) => (
-            <div key={i} className="grid grid-cols-[minmax(0,1fr)_90px_auto] gap-2 items-center">
-              <SearchableSelect
-                value={l.material_id}
-                onValueChange={(v) => setLinhas((ls) => ls.map((x, j) => (j === i ? { ...x, material_id: v } : x)))}
-                options={opcoesProduto}
-                placeholder="Material…"
-                searchPlaceholder="Pesquisar material…"
-                listClassName="w-[420px]"
-              />
+
+          {origem === "manual" && (
+            <div className="space-y-1.5">
+              <Label htmlFor="custo-manual">Gasto total do kit (R$)</Label>
               <Input
-                aria-label="Quantidade por kit"
+                id="custo-manual"
                 inputMode="decimal"
-                value={l.quantidade}
-                onChange={(e) => setLinhas((ls) => ls.map((x, j) => (j === i ? { ...x, quantidade: e.target.value } : x)))}
+                value={manual}
+                onChange={(e) => setManual(e.target.value)}
+                placeholder="0,00"
+                className="max-w-[180px]"
               />
-              <Button
-                size="icon"
-                variant="ghost"
-                className="text-destructive"
-                title="Remover"
-                onClick={() => setLinhas((ls) => ls.filter((_, j) => j !== i))}
-              >
-                <Trash2 className="size-4" />
-              </Button>
+              <p className="text-xs text-muted-foreground">Valor digitado à mão: o imposto da loja é descontado à parte.</p>
             </div>
-          ))}
-          {linhas.length > 0 && (
-            <p className="text-xs text-muted-foreground text-right">
-              Custo dos materiais: <strong className="text-foreground">{formatCurrencyBrl(custoMateriais)}</strong>
-            </p>
+          )}
+
+          {origem === "composicao" && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-medium">Material gasto por kit</p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setLinhas((l) => [...l, { material_id: "", quantidade: "1", principal: false }])}
+                >
+                  <Plus className="size-4 mr-1" />
+                  Material
+                </Button>
+              </div>
+              {linhas.length === 0 && (
+                <p className="text-xs text-muted-foreground">
+                  Sem materiais. Ex.: kit com 200 placas → 200 × Ripado; some embalagem e dupla face se quiser o custo completo.
+                </p>
+              )}
+              {linhas.map((l, i) => (
+                <div key={i} className="grid grid-cols-[minmax(0,1fr)_72px_auto] items-center gap-2">
+                  <SearchableSelect
+                    value={l.material_id}
+                    onValueChange={(v) => setLinhas((ls) => ls.map((x, j) => (j === i ? { ...x, material_id: v } : x)))}
+                    options={opcoesProduto}
+                    placeholder="Material…"
+                    searchPlaceholder="Pesquisar material…"
+                    listClassName="w-[var(--radix-popover-trigger-width)] p-0"
+                  />
+                  <Input
+                    aria-label="Quantidade por kit"
+                    inputMode="decimal"
+                    value={l.quantidade}
+                    onChange={(e) => setLinhas((ls) => ls.map((x, j) => (j === i ? { ...x, quantidade: e.target.value } : x)))}
+                  />
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="text-destructive"
+                    title="Remover"
+                    onClick={() => setLinhas((ls) => ls.filter((_, j) => j !== i))}
+                  >
+                    <Trash2 className="size-4" />
+                  </Button>
+                </div>
+              ))}
+              {linhas.length > 0 && (
+                <p className="text-right text-xs text-muted-foreground">
+                  Custo dos materiais: <strong className="text-foreground">{formatCurrencyBrl(custoMateriais)}</strong>
+                </p>
+              )}
+            </div>
           )}
         </div>
-        )}
 
-        <DialogFooter className="gap-2 sm:gap-0">
+        <DialogFooter className="shrink-0 gap-2 border-t px-5 py-3 sm:gap-2">
           <Button variant="outline" onClick={onFechar}>
             Cancelar
           </Button>
           <Button onClick={salvar} disabled={salvando}>
-            {salvando ? "A guardar…" : "Guardar"}
+            {salvando ? "Salvando…" : "Salvar"}
           </Button>
         </DialogFooter>
       </DialogContent>
