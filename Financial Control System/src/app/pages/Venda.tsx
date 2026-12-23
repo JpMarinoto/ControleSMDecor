@@ -124,6 +124,7 @@ export function Venda() {
   const retornoConferenciaRef = useRef<string | null>(null);
   const [vendas, setVendas] = useState<Venda[]>([]);
   const [produtos, setProdutos] = useState<any[]>([]);
+  const [clientes, setClientes] = useState<any[]>([]);
   const [detailVenda, setDetailVenda] = useState<Venda | null>(null);
   const [detailAdding, setDetailAdding] = useState(false);
   const [addItemProdutoId, setAddItemProdutoId] = useState("");
